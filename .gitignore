@@ -1,0 +1,22 @@
+# Local data
+data/
+config.yaml
+logs/
+test-*/
+releases/
+
+# Go
+*.test
+coverage.out
+/server
+.cache/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+internal/webui/dist/
+
+# OS / editor
+.DS_Store
+.idea/
