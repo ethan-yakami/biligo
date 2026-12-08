@@ -450,9 +450,13 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		cancel()
 	}
 
+	if proxyRuntime == nil && m.ticket != nil {
+		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
+	}
+
 	keepAliveCtx, stopKeepAlive := context.WithCancel(ctx)
 	defer stopKeepAlive()
-	go m.runRestockKeepAlive(keepAliveCtx, proxyRuntime, superRuntime)
+	go m.runRestockKeepAlive(keepAliveCtx, taskID, proxyRuntime, superRuntime)
 
 	lastHeartbeatLog := time.Time{}
 	lastHeartbeatMessage := ""
@@ -705,17 +709,22 @@ func maxInt(value int, fallback int) int {
 	return fallback
 }
 
-func (m *Manager) runRestockKeepAlive(ctx context.Context, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime) {
+func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime) {
 	if m.ticket == nil {
 		return
 	}
 	ticker := time.NewTicker(restockKeepAliveInterval)
 	defer ticker.Stop()
+	lastEdgeRefresh := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if proxyRuntime == nil && time.Since(lastEdgeRefresh) >= 15*time.Minute {
+				m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
+				lastEdgeRefresh = time.Now()
+			}
 			keepCtx, cancel := context.WithTimeout(ctx, restockKeepAliveTimeout)
 			_ = m.ticket.WarmupShow(keepCtx, 1)
 			if superRuntime != nil {
@@ -2767,6 +2776,9 @@ func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, t
 	client := m.ticketClient(proxyRuntime)
 	message := fmt.Sprintf("距离起售不足 %d 秒，开始预热抢票连接。", int(saleStartWarmupBefore.Seconds()))
 	m.setRuntime(taskID, "waiting_start", message, "info")
+	if proxyRuntime == nil {
+		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, true)
+	}
 	if err := client.WarmupShow(ctx, saleStartWarmupRequestCount); err != nil {
 		m.setRuntime(taskID, "waiting_start", "预热抢票连接失败："+err.Error(), "warn")
 	} else {
@@ -2786,6 +2798,33 @@ func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, t
 			}
 			_ = client.WarmupBaseURL(ctx, baseURL, 1)
 		}
+	}
+}
+
+func (m *Manager) optimizeDirectEdgeNodes(ctx context.Context, taskID int64, superRuntime *superModeRuntime, forceResetIdle bool) {
+	if m.ticket == nil || ctx.Err() != nil {
+		return
+	}
+	extraURLs := make([]string, 0, 3)
+	if superRuntime != nil {
+		extraURLs = append(extraURLs, superRuntime.baseURLs...)
+	} else {
+		extraURLs = append(extraURLs, superModeBaseURLs...)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2800*time.Millisecond)
+	summaries := m.ticket.OptimizeEdgeNodes(probeCtx, forceResetIdle, extraURLs...)
+	cancel()
+	if len(summaries) == 0 {
+		return
+	}
+	segments := make([]string, 0, len(summaries))
+	for _, item := range summaries {
+		if text := item.FormatLogSegment(); text != "" {
+			segments = append(segments, text)
+		}
+	}
+	if len(segments) > 0 {
+		m.appendTaskLogAsync(taskID, "info", "官方节点并发测速优选完成（400ms 自动故障回退已启用）："+strings.Join(segments, "；")+"。")
 	}
 }
 

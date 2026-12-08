@@ -69,6 +69,7 @@ type Client struct {
 	cTokenWindow cTokenBrowserWindowState
 	timeOffset   time.Duration
 	cookieWarm   *cookieWarmState
+	edgeSelector *edgeRouteSelector
 }
 
 type OrderPrepareResult struct {
@@ -124,8 +125,9 @@ type projectPayload struct {
 }
 
 func NewClient(httpClient *http.Client) *Client {
+	var selector *edgeRouteSelector
 	if httpClient == nil {
-		httpClient = newKeepAliveHTTPClient()
+		httpClient, selector = newKeepAliveHTTPClientWithSelector()
 	} else {
 		httpClient = withCookieJar(httpClient)
 	}
@@ -137,15 +139,23 @@ func NewClient(httpClient *http.Client) *Client {
 		createTimeMs: time.Now().UnixMilli(),
 		cTokenWindow: generateCTokenBrowserWindowState(),
 		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
+		edgeSelector: selector,
 	}
 }
 
 func newKeepAliveHTTPClient() *http.Client {
+	client, _ := newKeepAliveHTTPClientWithSelector()
+	return client
+}
+
+func newKeepAliveHTTPClientWithSelector() (*http.Client, *edgeRouteSelector) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{
+	baseDialer := (&net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}).DialContext
+	selector := newEdgeRouteSelector(baseDialer)
+	transport.DialContext = selector.DialContext
 	transport.TLSHandshakeTimeout = 4 * time.Second
 	transport.ResponseHeaderTimeout = 6 * time.Second
 	transport.ExpectContinueTimeout = time.Second
@@ -167,7 +177,7 @@ func newKeepAliveHTTPClient() *http.Client {
 		Timeout:   15 * time.Second,
 		Transport: transport,
 		Jar:       jar,
-	}
+	}, selector
 }
 
 func withCookieJar(httpClient *http.Client) *http.Client {
@@ -195,8 +205,9 @@ func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
 }
 
 func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
+	var selector *edgeRouteSelector
 	if httpClient == nil {
-		httpClient = newKeepAliveHTTPClient()
+		httpClient, selector = newKeepAliveHTTPClientWithSelector()
 	} else {
 		httpClient = withCookieJar(httpClient)
 	}
@@ -212,6 +223,7 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 		cTokenWindow: c.cTokenWindow,
 		timeOffset:   c.timeOffset,
 		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
+		edgeSelector: selector,
 	}
 }
 
@@ -234,6 +246,7 @@ func (c *Client) WithShowBaseURL(baseURL string) *Client {
 		cTokenWindow: c.cTokenWindow,
 		timeOffset:   c.timeOffset,
 		cookieWarm:   c.cookieWarm,
+		edgeSelector: c.edgeSelector,
 	}
 	next.mirrorCookiesToBase(baseURL, c.cookieMirrorSourceBaseURLs(c.showBaseURL)...)
 	return next
@@ -257,7 +270,50 @@ func (c *Client) WithTimeOffset(offset time.Duration) *Client {
 		cTokenWindow: c.cTokenWindow,
 		timeOffset:   offset,
 		cookieWarm:   c.cookieWarm,
+		edgeSelector: c.edgeSelector,
 	}
+}
+
+// OptimizeEdgeNodes concurrently resolves and probes official edge IPs for the
+// active ticket domains, pinning the lowest-RTT IP with 400ms auto-failover.
+func (c *Client) OptimizeEdgeNodes(ctx context.Context, forceResetIdle bool, extraBaseURLs ...string) []EdgeRouteSummary {
+	if c == nil || c.edgeSelector == nil || !strings.HasPrefix(strings.ToLower(c.showBaseURL), "https://") {
+		return nil
+	}
+	targets := make([]string, 0, 2+len(extraBaseURLs))
+	targets = append(targets, c.showBaseURL)
+	if strings.HasPrefix(strings.ToLower(c.mallBaseURL), "https://") {
+		targets = append(targets, c.mallBaseURL)
+	}
+	for _, raw := range extraBaseURLs {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "https://") {
+			targets = append(targets, raw)
+		}
+	}
+	summaries := c.edgeSelector.OptimizeHosts(ctx, targets)
+	if len(summaries) == 0 || c.httpClient == nil {
+		return summaries
+	}
+	shouldReset := forceResetIdle
+	if !shouldReset {
+		for _, item := range summaries {
+			if item.PrimarySwitched {
+				shouldReset = true
+				break
+			}
+		}
+	}
+	if shouldReset {
+		c.httpClient.CloseIdleConnections()
+	}
+	return summaries
+}
+
+func (c *Client) penalizeActiveEdge(endpoint *url.URL) {
+	if c == nil || c.edgeSelector == nil || endpoint == nil {
+		return
+	}
+	c.edgeSelector.PenalizePrimary(endpoint.Hostname())
 }
 
 func (c *Client) nowMillis() int64 {
@@ -1189,10 +1245,16 @@ func (c *Client) doJSON(ctx context.Context, method string, endpoint string, bod
 	resp, err := c.httpClient.Do(req)
 	elapsed := time.Since(startedAt)
 	if err != nil {
+		if ctx.Err() == nil {
+			c.penalizeActiveEdge(req.URL)
+		}
 		if label != "" {
 			log.Printf("%s error dur=%dms host=%s err=%v", label, elapsed.Milliseconds(), req.URL.Host, err)
 		}
 		return err
+	}
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+		c.penalizeActiveEdge(req.URL)
 	}
 	if label != "" {
 		if payloadTimestamp > 0 {
@@ -1286,9 +1348,15 @@ func (c *Client) doHead(ctx context.Context, endpoint string) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() == nil {
+			c.penalizeActiveEdge(req.URL)
+		}
 		return err
 	}
 	defer drainAndClose(resp.Body)
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+		c.penalizeActiveEdge(req.URL)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return fmt.Errorf("HEAD %s 返回状态码 %d", endpoint, resp.StatusCode)
 	}
