@@ -471,6 +471,7 @@ func (h *Handler) cookieLogin(c *gin.Context) {
 		return
 	}
 
+	cookie = h.enrichAndPersistAccountCookie(c.Request.Context(), 0, cookie)
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		name = username
@@ -615,6 +616,7 @@ func (h *Handler) verifyAccount(c *gin.Context) {
 	status := "login_invalid"
 	message := "Cookie 未通过 Bilibili 登录态验证。"
 	if loggedIn {
+		_ = h.enrichAndPersistAccountCookie(c.Request.Context(), id, cookie)
 		status = "logged_in"
 		message = "登录态验证成功。"
 	}
@@ -709,12 +711,36 @@ func (h *Handler) fetchTicketAccountContext(c *gin.Context) {
 		return
 	}
 
+	cookie = h.enrichAndPersistAccountCookie(c.Request.Context(), input.AccountID, cookie)
 	context, err := h.ticket.FetchAccountContext(c.Request.Context(), projectID, cookie)
 	if err != nil {
 		respondError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, context)
+}
+
+func (h *Handler) enrichAndPersistAccountCookie(ctx context.Context, accountID int64, cookie string) string {
+	if h == nil || h.auth == nil || strings.TrimSpace(cookie) == "" {
+		return cookie
+	}
+	if h.ticket != nil && !h.ticket.SupportsNativeHTTPS() {
+		return cookie
+	}
+	needBuvid, needTicket := biliauth.NeedsBrowserCookieEnrichment(cookie, time.Now())
+	if !needBuvid && !needTicket {
+		return cookie
+	}
+	enrichCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	enriched, changed := h.auth.EnrichBrowserCookie(enrichCtx, cookie)
+	cancel()
+	if !changed || strings.TrimSpace(enriched) == "" {
+		return cookie
+	}
+	if accountID > 0 && h.store != nil {
+		_ = h.store.UpdateAccountCookieValue(context.Background(), accountID, enriched)
+	}
+	return enriched
 }
 
 func (h *Handler) listNotifications(c *gin.Context) {

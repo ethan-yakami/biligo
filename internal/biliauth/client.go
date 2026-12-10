@@ -22,7 +22,13 @@ const (
 )
 
 type Client struct {
-	httpClient *http.Client
+	httpClient    *http.Client
+	qrGenerateURL string
+	qrPollURL     string
+	navURL        string
+	spiURL        string
+	genTicketURL  string
+	nowFunc       func() time.Time
 }
 
 type QRStartResult struct {
@@ -46,11 +52,27 @@ func NewClient(httpClient *http.Client) *Client {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Client{httpClient: httpClient}
+	return &Client{
+		httpClient:    httpClient,
+		qrGenerateURL: qrGenerateURL,
+		qrPollURL:     qrPollURL,
+		navURL:        navURL,
+		spiURL:        defaultSPIURL,
+		genTicketURL:  defaultGenWebTicketURL,
+		nowFunc:       time.Now,
+	}
+}
+
+func (c *Client) now() time.Time {
+	if c != nil && c.nowFunc != nil {
+		return c.nowFunc()
+	}
+	return time.Now()
 }
 
 func (c *Client) StartQRLogin(ctx context.Context) (QRStartResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qrGenerateURL, nil)
+	endpoint := firstNonEmpty(c.qrGenerateURL, qrGenerateURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return QRStartResult{}, err
 	}
@@ -97,7 +119,7 @@ func (c *Client) PollQRLogin(ctx context.Context, qrcodeKey string) (QRPollResul
 		return QRPollResult{}, errors.New("qrcode_key 不能为空")
 	}
 
-	endpoint := qrPollURL + "?qrcode_key=" + url.QueryEscape(qrcodeKey)
+	endpoint := firstNonEmpty(c.qrPollURL, qrPollURL) + "?qrcode_key=" + url.QueryEscape(qrcodeKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return QRPollResult{}, err
@@ -144,6 +166,7 @@ func (c *Client) PollQRLogin(ctx context.Context, qrcodeKey string) (QRPollResul
 				Code:    stateCode,
 			}, nil
 		}
+		cookie, _ = c.EnrichBrowserCookie(ctx, cookie)
 		return QRPollResult{
 			OK:       true,
 			Status:   "confirmed",
@@ -169,7 +192,8 @@ func (c *Client) VerifyCookie(ctx context.Context, cookie string) (string, bool,
 		return "", false, nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, navURL, nil)
+	endpoint := firstNonEmpty(c.navURL, navURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", false, err
 	}

@@ -4,6 +4,7 @@ config.yaml
 logs/
 test-*/
 releases/
+*.zip
 
 # Go
 *.test

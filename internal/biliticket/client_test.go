@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -944,5 +945,134 @@ func TestCreateOrderFreshUpdatesCalibratedTimestamp(t *testing.T) {
 	}
 	if timestamps[1] <= timestamps[0] {
 		t.Fatalf("fresh timestamp %d should be greater than first %d", timestamps[1], timestamps[0])
+	}
+}
+
+func TestPrepareAndCreateOrderAlignNeulNextAndChrome126Headers(t *testing.T) {
+	var prepareHeaders http.Header
+	var createHeaders http.Header
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mall-search-items/items_detail/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"projectId": 115241,
+					"screenList": []map[string]any{
+						{"id": 2001, "name": "首日", "ticket_list": []map[string]any{{"id": 3001, "desc": "普通票"}}},
+					},
+				},
+			})
+		case "/api/ticket/order/prepare":
+			prepareHeaders = r.Header.Clone()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"token": "tok_1", "ptoken": "ptok_1"},
+			})
+		case "/api/ticket/order/createV2":
+			createHeaders = r.Header.Clone()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"errno": 0,
+				"data":  map[string]any{"orderId": "8001489999999999"},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL(server.Client(), server.URL)
+	task := model.Task{
+		ProjectID:    115241,
+		ScreenID:     2001,
+		SKUID:        3001,
+		Quantity:     1,
+		OrderType:    1,
+		PayMoney:     9800,
+		IsHotProject: true,
+	}
+	cookie := "SESSDATA=s1; bili_jct=c1; buvid3=b3; buvid4=b4; bili_ticket=bt1; kfcTime=1"
+	prepared, err := client.PrepareOrder(context.Background(), task, cookie)
+	if err != nil {
+		t.Fatalf("PrepareOrder: %v", err)
+	}
+	if _, err := client.CreateOrder(context.Background(), task, cookie, prepared); err != nil {
+		t.Fatalf("CreateOrder: %v", err)
+	}
+
+	wantReferer := "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=115241"
+	for name, hdr := range map[string]http.Header{"prepare": prepareHeaders, "createV2": createHeaders} {
+		if got := hdr.Get("Origin"); got != "https://mall.bilibili.com" {
+			t.Fatalf("%s Origin = %q, want https://mall.bilibili.com", name, got)
+		}
+		if got := hdr.Get("Referer"); got != wantReferer {
+			t.Fatalf("%s Referer = %q, want %q", name, got, wantReferer)
+		}
+		if got := hdr.Get("Accept"); got != "application/json, text/plain, */*" {
+			t.Fatalf("%s Accept = %q", name, got)
+		}
+		if got := hdr.Get("Sec-Ch-Ua"); got != ticketSecChUA {
+			t.Fatalf("%s Sec-Ch-Ua = %q, want %q", name, got, ticketSecChUA)
+		}
+		if got := hdr.Get("Sec-Ch-Ua-Mobile"); got != "?0" {
+			t.Fatalf("%s Sec-Ch-Ua-Mobile = %q", name, got)
+		}
+		if got := hdr.Get("Sec-Ch-Ua-Platform"); got != `"Windows"` {
+			t.Fatalf("%s Sec-Ch-Ua-Platform = %q", name, got)
+		}
+		if got := hdr.Get("Sec-Fetch-Dest"); got != "empty" || hdr.Get("Sec-Fetch-Mode") != "cors" {
+			t.Fatalf("%s Sec-Fetch-Dest/Mode = %q / %q", name, hdr.Get("Sec-Fetch-Dest"), hdr.Get("Sec-Fetch-Mode"))
+		}
+	}
+}
+
+func TestComputeSecFetchSiteMatchesOfficialDomains(t *testing.T) {
+	cases := []struct {
+		target  string
+		origin  string
+		referer string
+		want    string
+	}{
+		{
+			target:  "https://mall.bilibili.com/mall-search-items/items_detail/info",
+			origin:  "https://mall.bilibili.com",
+			referer: "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=115241",
+			want:    "same-origin",
+		},
+		{
+			target:  "https://show.bilibili.com/api/ticket/order/prepare?project_id=115241",
+			origin:  "https://mall.bilibili.com",
+			referer: "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=115241",
+			want:    "same-site",
+		},
+		{
+			target:  "https://www.bilibili.cn/api/ticket/order/createV2?project_id=115241",
+			origin:  "https://mall.bilibili.com",
+			referer: "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=115241",
+			want:    "cross-site",
+		},
+		{
+			target:  "https://www.biligo.com/api/ticket/order/createV2?project_id=115241",
+			origin:  "https://mall.bilibili.com",
+			referer: "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=115241",
+			want:    "cross-site",
+		},
+		{
+			target:  "https://show.bilibili.com/api/ticket/buyer/list",
+			origin:  "",
+			referer: "https://show.bilibili.com/",
+			want:    "same-origin",
+		},
+	}
+
+	for _, tc := range cases {
+		u, err := url.Parse(tc.target)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.target, err)
+		}
+		if got := computeSecFetchSite(u, tc.origin, tc.referer); got != tc.want {
+			t.Fatalf("computeSecFetchSite(%s, origin=%q) = %q, want %q", tc.target, tc.origin, got, tc.want)
+		}
 	}
 }

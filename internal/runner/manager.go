@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fdcs99/biligo/internal/biliauth"
 	"github.com/fdcs99/biligo/internal/biliticket"
 	"github.com/fdcs99/biligo/internal/events"
 	"github.com/fdcs99/biligo/internal/model"
@@ -309,7 +310,7 @@ func (m *Manager) runRush(ctx context.Context, taskID int64, cookie string, task
 	}
 
 	var ok bool
-	timeOffset, task, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
+	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
 		return m.refreshHotProjectBeforeSaleStart(checkCtx, taskID, current, cookie)
 	}, !isConcurrentProxyTask(task))
 	if !ok {
@@ -360,7 +361,7 @@ func (m *Manager) runHybrid(ctx context.Context, taskID int64, cookie string, ta
 	timeOffset := time.Duration(task.TimeOffsetMillis) * time.Millisecond
 
 	var ok bool
-	timeOffset, task, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
+	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
 		return m.refreshHotProjectBeforeSaleStart(checkCtx, taskID, current, cookie)
 	}, !isConcurrentProxyTask(task))
 	if !ok {
@@ -452,6 +453,11 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 
 	if proxyRuntime == nil && m.ticket != nil {
 		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
+	}
+	if m.shouldEnrichTaskCookie(cookie) {
+		enrichCtx, cancelEnrich := context.WithTimeout(ctx, 2500*time.Millisecond)
+		cookie = m.maybeEnrichTaskCookie(enrichCtx, taskID, task.AccountID, cookie, proxyRuntime)
+		cancelEnrich()
 	}
 
 	keepAliveCtx, stopKeepAlive := context.WithCancel(ctx)
@@ -2576,7 +2582,7 @@ func (m *Manager) wait(ctx context.Context, duration time.Duration) bool {
 }
 
 func (m *Manager) waitUntilSaleStart(ctx context.Context, taskID int64, saleStart time.Time, timeOffset time.Duration, proxyRuntime *taskProxyRuntime, hotProjectCheck func() bool, warmupEnabled bool) bool {
-	_, _, ok := m.waitUntilSaleStartPrepared(ctx, taskID, model.Task{TimeSyncStrategy: model.TimeSyncStrategyLocal}, "", saleStart, timeOffset, proxyRuntime, nil, func(_ context.Context, current model.Task) (model.Task, bool) {
+	_, _, _, ok := m.waitUntilSaleStartPrepared(ctx, taskID, model.Task{TimeSyncStrategy: model.TimeSyncStrategyLocal}, "", saleStart, timeOffset, proxyRuntime, nil, func(_ context.Context, current model.Task) (model.Task, bool) {
 		if hotProjectCheck == nil {
 			return current, true
 		}
@@ -2585,9 +2591,10 @@ func (m *Manager) waitUntilSaleStart(ctx context.Context, taskID int64, saleStar
 	return ok
 }
 
-func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, task model.Task, cookie string, saleStart time.Time, timeOffset time.Duration, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, hotProjectCheck func(context.Context, model.Task) (model.Task, bool), warmupEnabled bool) (time.Duration, model.Task, bool) {
+func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, task model.Task, cookie string, saleStart time.Time, timeOffset time.Duration, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, hotProjectCheck func(context.Context, model.Task) (model.Task, bool), warmupEnabled bool) (time.Duration, model.Task, string, bool) {
 	nextReportAt := time.Now().Add(saleStartWaitReportInterval)
 	hotProjectChecked := false
+	cookieEnriched := false
 	warmedUp := false
 	warmedUpAt := time.Time{}
 	resynced := false
@@ -2608,10 +2615,19 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 			}
 		}
 		if remaining <= 0 {
-			return timeOffset, task, true
+			if !cookieEnriched && m.shouldEnrichTaskCookie(cookie) {
+				bgCookie := cookie
+				accountID := task.AccountID
+				go func() {
+					enrichCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+					defer cancel()
+					_ = m.maybeEnrichTaskCookie(enrichCtx, taskID, accountID, bgCookie, proxyRuntime)
+				}()
+			}
+			return timeOffset, task, cookie, true
 		}
 		if ctx.Err() != nil {
-			return timeOffset, task, false
+			return timeOffset, task, cookie, false
 		}
 		if !hotProjectChecked && remaining <= hotProjectCheckBefore {
 			hotProjectChecked = true
@@ -2622,7 +2638,7 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 				cancel()
 				task = updatedTask
 				if !ok && ctx.Err() != nil {
-					return timeOffset, task, false
+					return timeOffset, task, cookie, false
 				}
 			}
 			continue
@@ -2633,7 +2649,7 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 			err := proxyRuntime.pullAndActivate(pullCtx)
 			cancel()
 			if ctx.Err() != nil {
-				return timeOffset, task, false
+				return timeOffset, task, cookie, false
 			}
 			if err != nil {
 				m.setRuntime(taskID, "waiting_start", "代理 API 拉取失败："+err.Error(), "warn")
@@ -2642,12 +2658,27 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 			}
 			continue
 		}
+		if !cookieEnriched && remaining <= saleStartWarmupBefore && remaining > 5*time.Second {
+			cookieEnriched = true
+			if m.shouldEnrichTaskCookie(cookie) {
+				if proxyRuntime != nil && !isConcurrentProxyTask(task) {
+					_ = proxyRuntime.ensureReady(ctx)
+				}
+				enrichTimeout := preSaleStepTimeout(remaining, 5*time.Second, 400*time.Millisecond, 2500*time.Millisecond)
+				enrichCtx, cancel := context.WithTimeout(ctx, enrichTimeout)
+				cookie = m.maybeEnrichTaskCookie(enrichCtx, taskID, task.AccountID, cookie, proxyRuntime)
+				cancel()
+				if ctx.Err() != nil {
+					return timeOffset, task, cookie, false
+				}
+			}
+		}
 		if warmupEnabled && !warmedUp && remaining <= saleStartWarmupBefore {
 			warmedUp = true
 			if proxyRuntime != nil {
 				if err := proxyRuntime.ensureReady(ctx); err != nil {
 					m.setRuntime(taskID, "failed", "预热前准备代理失败："+err.Error(), "error")
-					return timeOffset, task, false
+					return timeOffset, task, cookie, false
 				}
 			}
 			warmupTimeout := preSaleStepTimeout(remaining, 10*time.Second, 300*time.Millisecond, 12*time.Second)
@@ -2655,7 +2686,7 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 			m.warmupShowBeforeSaleStart(warmupCtx, taskID, task, cookie, proxyRuntime, superRuntime)
 			cancel()
 			if ctx.Err() != nil {
-				return timeOffset, task, false
+				return timeOffset, task, cookie, false
 			}
 			warmedUpAt = time.Now()
 			continue
@@ -2668,7 +2699,7 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 				updatedTask, newOffset, ok := m.resyncTaskTimeBeforeSaleStart(resyncCtx, task, timeOffset)
 				cancel()
 				if ctx.Err() != nil {
-					return timeOffset, task, false
+					return timeOffset, task, cookie, false
 				}
 				if ok {
 					task = updatedTask
@@ -2691,7 +2722,7 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 				m.keepAliveShowBeforeSaleStart(keepAliveCtx, proxyRuntime, superRuntime)
 				cancel()
 				if ctx.Err() != nil {
-					return timeOffset, task, false
+					return timeOffset, task, cookie, false
 				}
 				continue
 			}
@@ -2708,9 +2739,40 @@ func (m *Manager) waitUntilSaleStartPrepared(ctx context.Context, taskID int64, 
 			waitFor = saleStartWaitTick
 		}
 		if !m.wait(ctx, waitFor) {
-			return timeOffset, task, false
+			return timeOffset, task, cookie, false
 		}
 	}
+}
+
+func (m *Manager) shouldEnrichTaskCookie(cookie string) bool {
+	if m == nil || m.ticket == nil || !m.ticket.SupportsNativeHTTPS() || strings.TrimSpace(cookie) == "" {
+		return false
+	}
+	needBuvid, needTicket := biliauth.NeedsBrowserCookieEnrichment(cookie, time.Now())
+	return needBuvid || needTicket
+}
+
+func (m *Manager) maybeEnrichTaskCookie(ctx context.Context, taskID int64, accountID int64, cookie string, proxyRuntime *taskProxyRuntime) string {
+	if !m.shouldEnrichTaskCookie(cookie) {
+		return cookie
+	}
+	var transportClient *http.Client
+	if proxyRuntime != nil && proxyRuntime.client != nil {
+		transportClient = proxyRuntime.client.HTTPClient()
+	} else if m.ticket != nil {
+		transportClient = m.ticket.HTTPClient()
+	}
+	enriched, changed := biliauth.EnrichBrowserCookieWithHTTPClient(ctx, transportClient, cookie)
+	if !changed || strings.TrimSpace(enriched) == "" {
+		return cookie
+	}
+	if accountID > 0 && m.store != nil {
+		_ = m.store.UpdateAccountCookieValue(context.Background(), accountID, enriched)
+	}
+	if taskID > 0 {
+		m.appendTaskLogAsync(taskID, "info", "会话信誉预检完成：已按官方浏览器流程补齐缺失的安全票据（bili_ticket / buvid3-4）。")
+	}
+	return enriched
 }
 
 func preSaleStepTimeout(remaining time.Duration, reserve time.Duration, minBudget time.Duration, maxBudget time.Duration) time.Duration {

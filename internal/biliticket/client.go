@@ -26,6 +26,7 @@ import (
 	"github.com/fdcs99/biligo/internal/tickettime"
 	"github.com/skip2/go-qrcode"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -34,6 +35,7 @@ const (
 	defaultAPIBaseURL  = "https://api.bilibili.com"
 	showReferer        = "https://show.bilibili.com/"
 	ticketUserAgent    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	ticketSecChUA      = `"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"`
 )
 
 var projectIDPattern = regexp.MustCompile(`^\d+$`)
@@ -610,6 +612,17 @@ func (c *Client) supportsTicketNativeProjectEndpoint() bool {
 	return err == nil && strings.EqualFold(parsed.Scheme, "https")
 }
 
+func (c *Client) SupportsNativeHTTPS() bool {
+	return c.supportsTicketNativeProjectEndpoint()
+}
+
+func (c *Client) HTTPClient() *http.Client {
+	if c == nil {
+		return nil
+	}
+	return c.httpClient
+}
+
 func (c *Client) WarmupShow(ctx context.Context, count int) error {
 	return c.WarmupBaseURL(ctx, c.showBaseURL, count)
 }
@@ -672,7 +685,7 @@ func (c *Client) PrepareOrder(ctx context.Context, task model.Task, cookie strin
 	}
 	var response map[string]any
 	endpoint := fmt.Sprintf("%s/api/ticket/order/prepare?project_id=%d", c.showBaseURL, task.ProjectID)
-	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, cookie, nil, &response); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, cookie, neulNextOrderHeaders(task.ProjectID), &response); err != nil {
 		return OrderPrepareResult{}, err
 	}
 	code, _ := optionalCode(response)
@@ -906,7 +919,7 @@ func (c *Client) createOrderWithPayload(ctx context.Context, task model.Task, co
 	}
 
 	var response map[string]any
-	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, cookie, nil, &response); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, cookie, neulNextOrderHeaders(task.ProjectID), &response); err != nil {
 		return OrderCreateResult{}, err
 	}
 	code := createV2Code(response)
@@ -1224,10 +1237,15 @@ func (c *Client) doJSON(ctx context.Context, method string, endpoint string, bod
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	req.Header.Set("Referer", showReferer)
 	req.Header.Set("User-Agent", ticketUserAgent)
+	req.Header.Set("Sec-Ch-Ua", ticketSecChUA)
+	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+	req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -1238,6 +1256,9 @@ func (c *Client) doJSON(ctx context.Context, method string, endpoint string, bod
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
+	}
+	if req.Header.Get("Sec-Fetch-Site") == "" {
+		req.Header.Set("Sec-Fetch-Site", computeSecFetchSite(req.URL, req.Header.Get("Origin"), req.Header.Get("Referer")))
 	}
 
 	label := orderDebugLabel(endpoint)
@@ -1292,6 +1313,51 @@ func orderDebugLabel(endpoint string) string {
 	default:
 		return ""
 	}
+}
+
+func neulNextOrderHeaders(projectID int64) map[string]string {
+	referer := defaultMallBaseURL + "/"
+	if projectID > 0 {
+		referer = fmt.Sprintf(defaultCTokenHrefFormat, projectID)
+	}
+	return map[string]string{
+		"Accept":  "application/json, text/plain, */*",
+		"Origin":  defaultMallBaseURL,
+		"Referer": referer,
+	}
+}
+
+func computeSecFetchSite(target *url.URL, originHeader string, refererHeader string) string {
+	if target == nil || target.Host == "" {
+		return "none"
+	}
+	var source *url.URL
+	if rawOrigin := strings.TrimSpace(originHeader); rawOrigin != "" {
+		if parsed, err := url.Parse(rawOrigin); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			source = parsed
+		}
+	}
+	if source == nil {
+		if rawReferer := strings.TrimSpace(refererHeader); rawReferer != "" {
+			if parsed, err := url.Parse(rawReferer); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+				source = parsed
+			}
+		}
+	}
+	if source == nil {
+		return "none"
+	}
+	if strings.EqualFold(source.Scheme, target.Scheme) && strings.EqualFold(source.Host, target.Host) {
+		return "same-origin"
+	}
+	if strings.EqualFold(source.Scheme, target.Scheme) {
+		srcSite, srcErr := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(source.Hostname()))
+		dstSite, dstErr := publicsuffix.EffectiveTLDPlusOne(strings.ToLower(target.Hostname()))
+		if srcErr == nil && dstErr == nil && srcSite != "" && strings.EqualFold(srcSite, dstSite) {
+			return "same-site"
+		}
+	}
+	return "cross-site"
 }
 
 func (c *Client) seedRequestCookies(endpoint *url.URL, cookieHeader string) bool {

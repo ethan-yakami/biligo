@@ -482,6 +482,19 @@ func (s *Store) UpdateAccountStatus(ctx context.Context, id int64, status string
 	return s.GetAccount(ctx, id)
 }
 
+func (s *Store) UpdateAccountCookieValue(ctx context.Context, id int64, cookie string) error {
+	cookie = strings.TrimSpace(cookie)
+	if s == nil || id <= 0 || cookie == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE accounts
+		SET cookie = ?, updated_at = ?
+		WHERE id = ?
+	`, cookie, nowText(), id)
+	return err
+}
+
 func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)
 	return err
