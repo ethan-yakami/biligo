@@ -1,0 +1,674 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Biligo 实时横条总控台</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #141923;
+    --bar: #171d29;
+    --bar-hover: #1e2636;
+    --border: #252e40;
+    --text: #e8eef9;
+    --muted: #8b98b1;
+    --green: #10b981;
+    --green-bg: rgba(16, 185, 129, 0.14);
+    --orange: #f97316;
+    --orange-bg: rgba(249, 115, 22, 0.14);
+    --blue: #38bdf8;
+    --blue-bg: rgba(56, 189, 248, 0.13);
+    --yellow: #eab308;
+    --yellow-bg: rgba(234, 179, 8, 0.13);
+    --red: #ef4444;
+    --red-bg: rgba(239, 68, 68, 0.14);
+    --gray: #64748b;
+    --gray-bg: rgba(100, 116, 139, 0.15);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+    min-height: 100vh;
+  }
+
+  /* Sticky Top Summary Strip */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 14px;
+    background: rgba(14, 18, 26, 0.94);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.2px;
+  }
+  .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+    flex-shrink: 0;
+  }
+  .live-dot.off { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+  .stats {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .stat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .stat-pill.active { border-color: #60a5fa; background: #1e293b; }
+  .stat-pill.won { color: #34d399; border-color: rgba(16,185,129,0.45); background: var(--green-bg); }
+  .stat-pill.rush { color: #fb923c; border-color: rgba(249,115,22,0.35); }
+  .stat-pill.restock { color: #38bdf8; border-color: rgba(56,189,248,0.35); }
+  .stat-pill.wait { color: #facc15; border-color: rgba(234,179,8,0.35); }
+  .stat-pill.off { color: #94a3b8; }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--bar-hover); border-color: #3b4b68; }
+  .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #1d4ed8; }
+  .btn.active { border-color: #38bdf8; color: #7dd3fc; background: rgba(56,189,248,0.12); }
+  .btn.pay { background: #059669; border-color: #10b981; color: #fff; font-weight: 600; }
+  .btn.pay:hover { background: #047857; }
+  .btn.danger { color: #fca5a5; }
+  .btn.danger:hover { border-color: var(--red); background: var(--red-bg); }
+
+  /* Main Content */
+  .main { padding: 10px 12px 24px; }
+
+  /* Mode 1: Horizontal Strip Rows */
+  .bar-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .row-bar {
+    display: grid;
+    grid-template-columns: 108px 132px 175px 175px minmax(160px, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    background: var(--bar);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--gray);
+    border-radius: 7px;
+    transition: background 0.15s, border-color 0.2s;
+  }
+  .row-bar:hover { background: var(--bar-hover); }
+  .row-bar.st-won {
+    border-left-color: var(--green);
+    border-color: rgba(16, 185, 129, 0.55);
+    background: linear-gradient(90deg, rgba(16,185,129,0.16) 0%, rgba(23,29,41,0.96) 38%);
+    animation: wonGlow 2.4s ease-in-out infinite;
+  }
+  @keyframes wonGlow {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(16,185,129,0.18); }
+    50% { box-shadow: 0 0 12px 1px rgba(16,185,129,0.34); }
+  }
+  .row-bar.st-rush { border-left-color: var(--orange); }
+  .row-bar.st-restock { border-left-color: var(--blue); }
+  .row-bar.st-wait { border-left-color: var(--yellow); }
+  .row-bar.st-err { border-left-color: var(--red); }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-weight: 700;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .badge.st-won { background: var(--green-bg); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
+  .badge.st-rush { background: var(--orange-bg); color: #fb923c; }
+  .badge.st-restock { background: var(--blue-bg); color: #38bdf8; }
+  .badge.st-wait { background: var(--yellow-bg); color: #facc15; }
+  .badge.st-err { background: var(--red-bg); color: #f87171; }
+  .badge.st-idle { background: var(--gray-bg); color: #94a3b8; }
+
+  .port-cell {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .port-label {
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tiny-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: #1e293b;
+    color: #94a3b8;
+    border: 1px solid #334155;
+  }
+  .tiny-tag.sse { color: #34d399; border-color: rgba(16,185,129,0.35); }
+  .tiny-tag.silence { color: #fbbf24; border-color: rgba(251,191,36,0.35); }
+  .port-sub {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .who-cell, .ticket-cell, .msg-cell {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .who-main { font-weight: 600; color: #f1f5f9; }
+  .who-sub { font-size: 11px; color: var(--muted); margin-left: 4px; }
+  .ticket-cell { color: #cbd5e1; font-size: 12px; }
+  .order-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(16, 185, 129, 0.22);
+    color: #6ee7b7;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    font-weight: 700;
+    margin-right: 6px;
+  }
+  .msg-text { color: var(--muted); font-size: 12px; }
+  .row-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    justify-content: flex-end;
+  }
+
+  /* Mode 2: Ultra-Compact Horizontal Strip HUD */
+  .hud-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: var(--bar);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--gray);
+    text-decoration: none;
+    color: var(--text);
+    transition: transform 0.1s, background 0.15s;
+    max-width: 340px;
+  }
+  .hud-pill:hover { background: var(--bar-hover); transform: translateY(-1px); }
+  .hud-pill.st-won {
+    border-left-color: var(--green);
+    border-color: rgba(16,185,129,0.65);
+    background: rgba(16,185,129,0.18);
+    animation: wonGlow 2.4s ease-in-out infinite;
+  }
+  .hud-pill.st-rush { border-left-color: var(--orange); }
+  .hud-pill.st-restock { border-left-color: var(--blue); }
+  .hud-pill.st-wait { border-left-color: var(--yellow); }
+  .hud-pill.st-err { border-left-color: var(--red); }
+  .hud-port { font-weight: 700; font-size: 12px; color: #f8fafc; white-space: nowrap; }
+  .hud-who { font-size: 12px; color: #cbd5e1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+  .hud-st { font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .hud-st.st-won { color: #34d399; }
+  .hud-st.st-rush { color: #fb923c; }
+  .hud-st.st-restock { color: #38bdf8; }
+  .hud-st.st-wait { color: #facc15; }
+  .hud-st.st-err { color: #f87171; }
+  .hud-st.st-idle { color: #94a3b8; }
+
+  .empty-state {
+    text-align: center;
+    padding: 40px 16px;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+
+  /* Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%;
+    max-width: 580px;
+    background: #141923;
+    border: 1px solid #2e3a52;
+    border-radius: 10px;
+    padding: 16px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.55);
+  }
+  .modal h3 { font-size: 15px; margin-bottom: 10px; }
+  .modal label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  .modal textarea, .modal input[type="text"] {
+    width: 100%;
+    background: #0c0f14;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  .modal textarea { min-height: 130px; resize: vertical; }
+  .modal-hint { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.5; }
+  .modal-footer {
+    margin-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+
+  @media (max-width: 960px) {
+    .row-bar {
+      grid-template-columns: 96px 115px 1fr auto;
+    }
+    .ticket-cell, .msg-cell { display: none; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span id="liveDot" class="live-dot"></span>
+      <span>Biligo 实时横条总控台</span>
+      <span class="tiny-tag">只读零侵入</span>
+    </div>
+
+    <div class="stats" id="statsBar">
+      <span class="stat-pill active" data-filter="all">总计 <b id="cAll">0</b></span>
+      <span class="stat-pill won" data-filter="won">🟢 已抢到 <b id="cWon">0</b></span>
+      <span class="stat-pill rush" data-filter="rush">🔥 抢票 <b id="cRush">0</b></span>
+      <span class="stat-pill restock" data-filter="restock">🔄 回流 <b id="cRestock">0</b></span>
+      <span class="stat-pill wait" data-filter="wait">⏳ 待开 <b id="cWait">0</b></span>
+      <span class="stat-pill off" data-filter="off">⚪ 离线/空 <b id="cOff">0</b></span>
+    </div>
+
+    <div class="actions">
+      <button id="viewBtn" class="btn" title="切换紧凑横条列表 / 极简胶囊横条">视图: 横条列表</button>
+      <button id="soundBtn" class="btn active" title="抢到票时播放提示音">🔊 音效开</button>
+      <button id="scanBtn" class="btn active" title="每5秒自动发现本机新开的Biligo端口">动态扫描: 开</button>
+      <button id="manageBtn" class="btn primary">+ 节点管理</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <div id="container"></div>
+  </main>
+
+  <div id="modal" class="modal-backdrop">
+    <div class="modal">
+      <h3>动态节点管理（实时生效，无需重启）</h3>
+      <label>批量粘贴添加（支持 Mac / Windows / Linux 任意端口，每行一个）</label>
+      <textarea id="batchInput" placeholder="# 格式：地址:端口 | 标签(可选) | 面板密码(可选)&#10;127.0.0.1:18084 | 本地1号&#10;127.0.0.1:18085 | 本地2号&#10;139.224.174.25:18080 | 阿里云上海-1 | panel_pass"></textarea>
+      <div class="modal-hint">
+        提示：跨机监控阿里云 Linux 节点时，若远端开启了本地白名单校验，建议用 SSH 端口转发（如 <code>ssh -N -L 28001:127.0.0.1:18080 root@ECS_IP</code>），然后在这里填 <code>127.0.0.1:28001 | 阿里云-1</code>。
+      </div>
+
+      <label>本机自动扫描端口段（每 5 秒自动发现新启动的端口）</label>
+      <div style="display:flex; gap:6px;">
+        <input type="text" id="scanRangeInput" placeholder="18080-18120,8080" />
+        <button id="saveScanBtn" class="btn">应用并扫描</button>
+      </div>
+
+      <div class="modal-footer">
+        <a href="/api/nodes/export" class="btn" download="nodes.json">导出 nodes.json</a>
+        <div style="display:flex; gap:6px;">
+          <button id="closeModalBtn" class="btn">关闭</button>
+          <button id="importBtn" class="btn primary">立即添加并监控</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  let state = { nodes: [], scanEnabled: true, scanRange: '18080-18120,8080' };
+  let viewMode = localStorage.getItem('hud_view') || 'list'; // 'list' | 'hud'
+  let soundOn = localStorage.getItem('hud_sound') !== '0';
+  let activeFilter = 'all';
+  const knownWonKeys = new Set();
+  let initializedWonSet = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function playWinChime() {
+    if (!soundOn) return;
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const notes = [880, 1174.66, 1567.98];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + i * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.11 + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.11);
+        osc.stop(ctx.currentTime + i * 0.11 + 0.38);
+      });
+    } catch (_) {}
+  }
+
+  function classifyRow(node, task) {
+    if (!node.online) {
+      return { cat: 'off', cls: 'st-err', label: node.authRequired ? '🔒 需密码' : '🔴 已离线', priority: 1 };
+    }
+    if (!task) {
+      return { cat: 'off', cls: 'st-idle', label: '⚪ 空闲无任务', priority: 6 };
+    }
+    const st = (task.status || '').toLowerCase();
+    if (task.won || st === 'waiting_payment' || st === 'paid' || st === 'succeeded' || st === 'success') {
+      return { cat: 'won', cls: 'st-won', label: '🟢 已抢到', priority: 0 };
+    }
+    if (st === 'failed' || st === 'error') {
+      return { cat: 'off', cls: 'st-err', label: '🔴 异常失败', priority: 2 };
+    }
+    if (st === 'running' || st === 'rushing' || st === 'submitting') {
+      return { cat: 'rush', cls: 'st-rush', label: '🔥 抢票中', priority: 3 };
+    }
+    if (st === 'restocking' || st === 'monitoring') {
+      return { cat: 'restock', cls: 'st-restock', label: '🔄 回流中', priority: 4 };
+    }
+    if (st === 'waiting_start' || st === 'dispatched' || st === 'warming') {
+      return { cat: 'wait', cls: 'st-wait', label: '⏳ 待开票', priority: 5 };
+    }
+    if (st === 'paused') {
+      return { cat: 'off', cls: 'st-idle', label: '⏸ 已暂停', priority: 6 };
+    }
+    return { cat: 'off', cls: 'st-idle', label: '⚪ ' + (task.status || '空闲'), priority: 6 };
+  }
+
+  function escapeHTML(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function buildRows() {
+    const rows = [];
+    for (const node of (state.nodes || [])) {
+      if (!node.online || !node.tasks || node.tasks.length === 0) {
+        const meta = classifyRow(node, null);
+        rows.push({ node, task: null, meta, key: node.id + '#empty' });
+      } else {
+        for (const task of node.tasks) {
+          const meta = classifyRow(node, task);
+          rows.push({ node, task, meta, key: node.id + '#' + task.taskId });
+        }
+      }
+    }
+    rows.sort((a, b) => {
+      if (a.meta.priority !== b.meta.priority) return a.meta.priority - b.meta.priority;
+      if (a.node.url !== b.node.url) return a.node.url.localeCompare(b.node.url);
+      return (a.task?.taskId || 0) - (b.task?.taskId || 0);
+    });
+    return rows;
+  }
+
+  function render() {
+    const rows = buildRows();
+    let cWon = 0, cRush = 0, cRestock = 0, cWait = 0, cOff = 0;
+    let newlyWon = false;
+
+    for (const r of rows) {
+      if (r.meta.cat === 'won') {
+        cWon++;
+        if (initializedWonSet && !knownWonKeys.has(r.key)) {
+          newlyWon = true;
+        }
+        knownWonKeys.add(r.key);
+      } else if (r.meta.cat === 'rush') cRush++;
+      else if (r.meta.cat === 'restock') cRestock++;
+      else if (r.meta.cat === 'wait') cWait++;
+      else cOff++;
+    }
+    initializedWonSet = true;
+    if (newlyWon) playWinChime();
+
+    $('cAll').textContent = rows.length;
+    $('cWon').textContent = cWon;
+    $('cRush').textContent = cRush;
+    $('cRestock').textContent = cRestock;
+    $('cWait').textContent = cWait;
+    $('cOff').textContent = cOff;
+
+    $('viewBtn').textContent = viewMode === 'hud' ? '视图: 极简横条' : '视图: 横条列表';
+    $('viewBtn').classList.toggle('active', viewMode === 'hud');
+    $('soundBtn').textContent = soundOn ? '🔊 音效开' : '🔇 音效关';
+    $('soundBtn').classList.toggle('active', soundOn);
+    $('scanBtn').textContent = state.scanEnabled ? '动态扫描: 开' : '动态扫描: 关';
+    $('scanBtn').classList.toggle('active', !!state.scanEnabled);
+
+    const filtered = activeFilter === 'all' ? rows : rows.filter(r => r.meta.cat === activeFilter);
+    const container = $('container');
+
+    if (filtered.length === 0) {
+      container.innerHTML = `<div class="empty-state">暂无匹配端口（当前动态扫描范围：<code>${escapeHTML(state.scanRange)}</code>，启动任意 Biligo 端口后 5 秒内自动出现，或点右上角「+ 节点管理」手动添加）</div>`;
+      return;
+    }
+
+    if (viewMode === 'hud') {
+      container.innerHTML = `<div class="hud-strip">${filtered.map(r => {
+        const who = r.task ? (r.task.buyerNames || r.task.accountName || r.task.taskName || '未命名') : (r.node.online ? '空闲' : '离线');
+        const extra = r.meta.cat === 'won' && r.task?.orderId ? ` · #${r.task.orderId.slice(-6)}` : '';
+        return `<a class="hud-pill ${r.meta.cls}" href="${escapeHTML(r.node.url)}" target="_blank" title="${escapeHTML(r.node.url + ' | ' + (r.task?.lastMessage || r.node.error || ''))}">
+          <span class="hud-port">${escapeHTML(r.node.label)}</span>
+          <span class="hud-who">${escapeHTML(who)}</span>
+          <span class="hud-st ${r.meta.cls}">${escapeHTML(r.meta.label + extra)}</span>
+        </a>`;
+      }).join('')}</div>`;
+      return;
+    }
+
+    container.innerHTML = `<div class="bar-list">${filtered.map(r => {
+      const n = r.node;
+      const t = r.task;
+      const whoMain = t ? (t.buyerNames || t.accountName || t.taskName || '未命名任务') : '--';
+      const whoSub = t && t.accountName && t.buyerNames && t.accountName !== t.buyerNames ? `(${t.accountName})` : '';
+      const ticket = t ? (t.ticketDisplay || t.projectName || '--') : (n.online ? '无运行任务' : (n.error || '未连接'));
+      const orderHtml = (t && t.orderId) ? `<span class="order-chip">订单 ${escapeHTML(t.orderId)}</span>` : '';
+      const msg = t ? (t.lastMessage || '') : (n.error || '');
+      const sseTag = n.sseConnected ? '<span class="tiny-tag sse">SSE</span>' : '';
+      const silenceTag = n.inRushSilence ? '<span class="tiny-tag silence">冲刺静默</span>' : '';
+      const autoTag = n.auto ? '<span class="tiny-tag">自动</span>' : '';
+      const payBtn = (t && t.payUrl) ? `<a class="btn pay" href="${escapeHTML(t.payUrl)}" target="_blank">去付款</a>` : '';
+      const rmBtn = !n.auto ? `<button class="btn danger" data-remove="${escapeHTML(n.id)}" title="从监控列表移除">×</button>` : '';
+
+      return `<div class="row-bar ${r.meta.cls}">
+        <div><span class="badge ${r.meta.cls}">${escapeHTML(r.meta.label)}</span></div>
+        <div class="port-cell">
+          <div class="port-label">${escapeHTML(n.label)} ${sseTag}${silenceTag}${autoTag}</div>
+          <div class="port-sub">${escapeHTML(n.url.replace(/^https?:\/\//, ''))}</div>
+        </div>
+        <div class="who-cell" title="${escapeHTML(whoMain + ' ' + whoSub)}">
+          <span class="who-main">${escapeHTML(whoMain)}</span>
+          <span class="who-sub">${escapeHTML(whoSub)}</span>
+        </div>
+        <div class="ticket-cell" title="${escapeHTML(ticket)}">${escapeHTML(ticket)}</div>
+        <div class="msg-cell" title="${escapeHTML(msg)}">${orderHtml}<span class="msg-text">${escapeHTML(msg)}</span></div>
+        <div class="row-actions">
+          ${payBtn}
+          <a class="btn" href="${escapeHTML(n.url)}" target="_blank">↗ 打开</a>
+          ${rmBtn}
+        </div>
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  // Event bindings
+  $('statsBar').addEventListener('click', (e) => {
+    const pill = e.target.closest('.stat-pill');
+    if (!pill) return;
+    activeFilter = pill.dataset.filter || 'all';
+    document.querySelectorAll('.stat-pill').forEach(el => el.classList.toggle('active', el === pill));
+    render();
+  });
+
+  $('viewBtn').addEventListener('click', () => {
+    viewMode = viewMode === 'hud' ? 'list' : 'hud';
+    localStorage.setItem('hud_view', viewMode);
+    render();
+  });
+
+  $('soundBtn').addEventListener('click', () => {
+    soundOn = !soundOn;
+    localStorage.setItem('hud_sound', soundOn ? '1' : '0');
+    if (soundOn) playWinChime();
+    render();
+  });
+
+  $('scanBtn').addEventListener('click', async () => {
+    const next = !state.scanEnabled;
+    await fetch('/api/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next, now: next })
+    });
+  });
+
+  $('manageBtn').addEventListener('click', () => {
+    $('scanRangeInput').value = state.scanRange || '18080-18120,8080';
+    $('modal').classList.add('open');
+  });
+  $('closeModalBtn').addEventListener('click', () => $('modal').classList.remove('open'));
+  $('modal').addEventListener('click', (e) => {
+    if (e.target === $('modal')) $('modal').classList.remove('open');
+  });
+
+  $('importBtn').addEventListener('click', async () => {
+    const text = $('batchInput').value.trim();
+    if (!text) return;
+    await fetch('/api/nodes/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    $('batchInput').value = '';
+    $('modal').classList.remove('open');
+  });
+
+  $('saveScanBtn').addEventListener('click', async () => {
+    const range = $('scanRangeInput').value.trim();
+    await fetch('/api/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, range, now: true })
+    });
+    $('modal').classList.remove('open');
+  });
+
+  $('container').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-remove]');
+    if (!btn) return;
+    await fetch('/api/nodes/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: btn.dataset.remove })
+    });
+  });
+
+  function connectStream() {
+    const es = new EventSource('/api/stream');
+    es.addEventListener('state', (ev) => {
+      try {
+        state = JSON.parse(ev.data);
+        $('liveDot').classList.remove('off');
+        render();
+      } catch (_) {}
+    });
+    es.onerror = () => {
+      $('liveDot').classList.add('off');
+    };
+  }
+
+  connectStream();
+})();
+</script>
+</body>
+</html>

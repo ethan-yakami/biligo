@@ -2340,7 +2340,7 @@ func TestHybridModeSwitchesToRestockAfterRushWindow(t *testing.T) {
 	}))
 	defer server.Close()
 
-	taskStore, task := createHybridTaskAt(t, time.Now().Add(-10*time.Second), 1, model.DurationModeUnlimited, "")
+	taskStore, task := createHybridTaskAt(t, time.Now(), 2, model.DurationModeUnlimited, "")
 	defer taskStore.Close()
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(server.Client(), server.URL), events.NewHub(), fakeTimeSync{})
@@ -2926,8 +2926,8 @@ func TestRunnerOpeningBurstFiveHighDensityRequestsOn429(t *testing.T) {
 	if updated.OrderID != "ORDER-BURST-5" {
 		t.Fatalf("OrderID = %q, want ORDER-BURST-5", updated.OrderID)
 	}
-	if prepareCalls.Load() != 1 {
-		t.Fatalf("prepare calls = %d, want 1", prepareCalls.Load())
+	if prepareCalls.Load() < 1 || prepareCalls.Load() > 3 {
+		t.Fatalf("prepare calls = %d, want 1..3 with 429 early-abort + fresh ptoken", prepareCalls.Load())
 	}
 	if createCalls.Load() != openingBurstCreateAttempts {
 		t.Fatalf("create calls = %d, want %d", createCalls.Load(), openingBurstCreateAttempts)
@@ -3160,8 +3160,8 @@ func TestRunnerSustained10sHighDensityAcrossMultipleRounds(t *testing.T) {
 	if updated.OrderID != "ORDER-ROUND-2" {
 		t.Fatalf("OrderID = %q, want ORDER-ROUND-2", updated.OrderID)
 	}
-	if prepareCalls.Load() != 1 {
-		t.Fatalf("prepare calls = %d, want 1 (same token reused on 429)", prepareCalls.Load())
+	if prepareCalls.Load() < 1 || prepareCalls.Load() > 3 {
+		t.Fatalf("prepare calls = %d, want 1..3 with 429 early-abort + fresh ptoken", prepareCalls.Load())
 	}
 	if shot6Timestamp.Load() <= shot1Timestamp.Load() {
 		t.Fatalf("Round 2 Shot #1 must rebuild fresh timestamp: shot1=%d shot6=%d", shot1Timestamp.Load(), shot6Timestamp.Load())
@@ -3361,5 +3361,97 @@ func TestRunnerConcurrentProxyDuplicateOrderDoesNotKillWinningWorker(t *testing.
 	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
 	if updated.OrderID != "ORDER-SAVED-FROM-100079" {
 		t.Fatalf("OrderID = %q, want ORDER-SAVED-FROM-100079", updated.OrderID)
+	}
+}
+
+func TestHybridModeSkipsBlindRushWhenDispatchedLate(t *testing.T) {
+	var infoCalls atomic.Int32
+	var prepareCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/mall-search-items/items_detail/info":
+			infoCalls.Add(1)
+			writeRunnerJSON(t, w, ticketDetailPayload(true))
+		case "/api/ticket/linkgoods/list":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"list": []any{}}})
+		case "/api/ticket/order/prepare":
+			prepareCalls.Add(1)
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"token": "prepared-token"}})
+		case "/api/ticket/order/createV2":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"orderId": "ORDER-LATE-RESTOCK", "pay_money": 68000}})
+		case "/api/ticket/order/getPayParam":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"code_url": "https://pay.example.test/order/ORDER-LATE-RESTOCK"}})
+		default:
+			t.Fatalf("unexpected request path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	taskStore, task := createHybridTaskAt(t, time.Now().Add(-10*time.Second), 1, model.DurationModeUnlimited, "")
+	defer taskStore.Close()
+
+	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(server.Client(), server.URL), events.NewHub(), fakeTimeSync{})
+	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+
+	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
+	if updated.OrderID != "ORDER-LATE-RESTOCK" {
+		t.Fatalf("OrderID = %q, want ORDER-LATE-RESTOCK", updated.OrderID)
+	}
+	if infoCalls.Load() == 0 {
+		t.Fatal("expected late-dispatched hybrid task to enter restock directly")
+	}
+	if prepareCalls.Load() != 1 {
+		t.Fatalf("prepare calls = %d, want 1 (blind rush skipped)", prepareCalls.Load())
+	}
+}
+
+func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
+	rt := newSuperModeRuntime(model.Task{SuperMode: true})
+	if rt == nil {
+		t.Fatal("expected non-nil superModeRuntime")
+	}
+	reordered, bestLabel, bestRTT := rt.reorderByRTT([]biliticket.EdgeRouteSummary{
+		{Host: "show.bilibili.com", SelectedIP: "1.1.1.1", SelectedRTTMs: 18},
+		{Host: "www.biligo.com", SelectedIP: "2.2.2.2", SelectedRTTMs: 4},
+		{Host: "www.bilibili.cn", SelectedIP: "3.3.3.3", SelectedRTTMs: 9},
+	})
+	if !reordered || bestLabel != "www.biligo.com" || bestRTT != 4 {
+		t.Fatalf("reorderByRTT = (%v, %q, %d), want (true, www.biligo.com, 4)", reordered, bestLabel, bestRTT)
+	}
+	if got := rt.currentBaseURL(); got != "https://www.biligo.com" {
+		t.Fatalf("currentBaseURL after RTT reorder = %q, want https://www.biligo.com", got)
+	}
+
+	rt.mark412Cooldown(time.Minute)
+	if rt.allHTTPSInCooldown() {
+		t.Fatal("allHTTPSInCooldown = true after only 1 domain marked")
+	}
+	switched, _, nextLabel := rt.switchNextHTTPS()
+	if !switched || nextLabel == "www.biligo.com" {
+		t.Fatalf("switchNextHTTPS = (%v, %q), want healthy alternate HTTPS domain", switched, nextLabel)
+	}
+
+	rt.mark412Cooldown(time.Minute)
+	switched2, _, _ := rt.switchNextHTTPS()
+	if !switched2 {
+		t.Fatal("expected switch to third healthy HTTPS domain")
+	}
+	rt.mark412Cooldown(time.Minute)
+	if !rt.allHTTPSInCooldown() {
+		t.Fatal("allHTTPSInCooldown = false after all 3 HTTPS domains marked")
+	}
+}
+
+func TestIsCreateSoftBlockedCodes(t *testing.T) {
+	for _, code := range []int64{900001, 900002, 221, 80110765} {
+		if !isCreateSoftBlocked(biliticket.OrderCreateResult{Code: code}) {
+			t.Fatalf("expected code %d to be recognized as soft-blocked", code)
+		}
+	}
+	if isCreateSoftBlocked(biliticket.OrderCreateResult{Code: 100009}) {
+		t.Fatal("code 100009 (sold out) must not be classified as soft-blocked")
 	}
 }

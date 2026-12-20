@@ -16,6 +16,7 @@ const (
 	ProxyGroupTypeAPI    = "api"
 
 	ProxyProviderKuaidailiDPS = "kuaidaili_dps"
+	ProxyProviderQingguo      = "qingguo"
 
 	ProxyProtocolHTTP   = "http"
 	ProxyProtocolHTTPS  = "https"
@@ -44,7 +45,7 @@ const (
 	BWSTaskModeScheduled = "scheduled"
 	BWSTaskModeImmediate = "immediate"
 
-	DefaultRushDurationSeconds = 600
+	DefaultRushDurationSeconds = 35
 	DefaultProxyAPIPullTimes   = 1
 	MaxProxyAPIPullTimes       = 20
 )
@@ -593,9 +594,16 @@ func NormalizeProxyProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case ProxyProviderKuaidailiDPS:
 		return ProxyProviderKuaidailiDPS
+	case ProxyProviderQingguo:
+		return ProxyProviderQingguo
 	default:
 		return ""
 	}
+}
+
+func IsSupportedProxyAPIProvider(provider string) bool {
+	normalized := NormalizeProxyProvider(provider)
+	return normalized == ProxyProviderKuaidailiDPS || normalized == ProxyProviderQingguo
 }
 
 func ParseProxyAPIPullTimes(value string) (int, bool) {

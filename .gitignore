@@ -21,3 +21,8 @@ internal/webui/dist/
 # OS / editor
 .DS_Store
 .idea/
+
+# Build outputs
+build/
+hud/bin/
+hud/nodes.json

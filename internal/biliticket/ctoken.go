@@ -6,15 +6,119 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sync"
 	"time"
 )
 
 const (
 	defaultCTokenDevicePixelRatio = 4.0
 	defaultCTokenHrefFormat       = "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=%d"
+	cTokenSessionMaxAgeMs         = int64(15 * time.Minute / time.Millisecond)
 )
 
 var defaultCTokenHistoryLength = randIntInclusive(2, 10)
+
+type cTokenSessionKey struct {
+	accountID int64
+	projectID int64
+}
+
+type cTokenSessionStore struct {
+	mu       sync.Mutex
+	windows  map[int64]cTokenBrowserWindowState
+	sessions map[cTokenSessionKey]cTokenSession
+}
+
+func newCTokenSessionStore() *cTokenSessionStore {
+	return &cTokenSessionStore{
+		windows:  make(map[int64]cTokenBrowserWindowState),
+		sessions: make(map[cTokenSessionKey]cTokenSession),
+	}
+}
+
+func (s *cTokenSessionStore) windowForAccountLocked(accountID int64) cTokenBrowserWindowState {
+	if s.windows == nil {
+		s.windows = make(map[int64]cTokenBrowserWindowState)
+	}
+	if win, ok := s.windows[accountID]; ok && win.screenWidth > 0 && win.screenHeight > 0 {
+		return win
+	}
+	win := generateCTokenBrowserWindowState()
+	s.windows[accountID] = win
+	return win
+}
+
+// warmSession anchors a realistic page-entry timestamp during T-30s warmup so
+// subsequent prepare/createV2 calls carry non-zero human dwell time.
+func (s *cTokenSessionStore) warmSession(accountID int64, projectID int64, userAgent string, nowMs int64) cTokenSession {
+	if s == nil {
+		return newCTokenSession(projectID, userAgent, nowMs, generateCTokenBrowserWindowState())
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[cTokenSessionKey]cTokenSession)
+	}
+	key := cTokenSessionKey{accountID: accountID, projectID: projectID}
+	if existing, ok := s.sessions[key]; ok && !existing.isZero() && nowMs-existing.state.ticketCollectionMs < cTokenSessionMaxAgeMs {
+		return existing
+	}
+	win := s.windowForAccountLocked(accountID)
+	// Anchor page open 2~12 seconds prior to warmup so dwell time reaches ~32~42s by sale start.
+	dwellOffsetMs := int64(randIntInclusive(2000, 12000))
+	session := newCTokenSession(projectID, userAgent, nowMs-dwellOffsetMs, win)
+	session.state.touchend = randIntInclusive(1, 3)
+	s.sessions[key] = session
+	return session
+}
+
+// prepareSession returns an active page session with realistic dwell time
+// (18~45s fallback if not pre-warmed) and monotonically advancing touchend.
+func (s *cTokenSessionStore) prepareSession(accountID int64, projectID int64, userAgent string, nowMs int64) cTokenSession {
+	if s == nil {
+		return newCTokenSession(projectID, userAgent, nowMs, generateCTokenBrowserWindowState())
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[cTokenSessionKey]cTokenSession)
+	}
+	key := cTokenSessionKey{accountID: accountID, projectID: projectID}
+	session, ok := s.sessions[key]
+	if !ok || session.isZero() || nowMs-session.state.ticketCollectionMs < 1000 || nowMs-session.state.ticketCollectionMs > cTokenSessionMaxAgeMs {
+		win := s.windowForAccountLocked(accountID)
+		dwellOffsetMs := int64(randIntInclusive(18000, 45000))
+		session = newCTokenSession(projectID, userAgent, nowMs-dwellOffsetMs, win)
+		session.state.touchend = randIntInclusive(1, 3)
+	} else {
+		session.state.touchend = minInt(200, session.state.touchend+randIntInclusive(1, 2))
+	}
+	s.sessions[key] = session
+	return session
+}
+
+// resetSession simulates a fresh page reload (e.g. after 900001 soft-block).
+func (s *cTokenSessionStore) resetSession(accountID int64, projectID int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, cTokenSessionKey{accountID: accountID, projectID: projectID})
+}
+
+func minInt(left int, right int) int {
+	if left < right {
+		return left
+	}
+	return right
+}
 
 type cTokenSession struct {
 	state cTokenRuntimeState

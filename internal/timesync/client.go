@@ -56,6 +56,7 @@ func NewClient(httpClient *http.Client) *Client {
 func NewClientWithEndpoint(httpClient *http.Client, endpoint string) *Client {
 	if httpClient == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
 		transport.DisableKeepAlives = false
 		transport.MaxIdleConnsPerHost = 8
 		transport.ForceAttemptHTTP2 = true

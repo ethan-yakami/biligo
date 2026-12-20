@@ -216,12 +216,13 @@ func TestHotProjectOrderSendsCTokenAndPToken(t *testing.T) {
 		t.Fatalf("prepare token is empty for hot project: %#v", prepareBody)
 	}
 	prepareBytes := decodeCTokenForTest(t, prepareCToken)
-	if prepareBytes[1] != 0 || prepareBytes[3] != 0 || prepareBytes[6] < 1 || prepareBytes[6] > 3 {
+	if prepareBytes[1] < 1 || prepareBytes[3] != 0 || prepareBytes[6] < 1 || prepareBytes[6] > 3 {
 		t.Fatalf("unexpected prepare ctoken bytes: %#v", prepareBytes)
 	}
 	prepareTimer := int(prepareBytes[8])<<8 | int(prepareBytes[9])
-	if prepareTimer < 10 || prepareTimer > 100 || prepareBytes[10] != 0 || prepareBytes[11] != 0 {
-		t.Fatalf("unexpected prepare timer fields: %#v", prepareBytes[8:12])
+	prepareTimediff := int(prepareBytes[10])<<8 | int(prepareBytes[11])
+	if prepareTimer < 10 || prepareTimer > 100 || prepareTimediff < 18 || prepareTimediff > 45 {
+		t.Fatalf("unexpected prepare timer/timediff fields: timer=%d timediff=%d bytes=%#v", prepareTimer, prepareTimediff, prepareBytes[8:12])
 	}
 
 	result, err := client.CreateOrder(context.Background(), task, "SESSDATA=test", prepared)

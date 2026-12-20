@@ -69,6 +69,7 @@ type Client struct {
 	apiBaseURL   string
 	createTimeMs int64
 	cTokenWindow cTokenBrowserWindowState
+	cTokenStore  *cTokenSessionStore
 	timeOffset   time.Duration
 	cookieWarm   *cookieWarmState
 	edgeSelector *edgeRouteSelector
@@ -140,6 +141,7 @@ func NewClient(httpClient *http.Client) *Client {
 		apiBaseURL:   defaultAPIBaseURL,
 		createTimeMs: time.Now().UnixMilli(),
 		cTokenWindow: generateCTokenBrowserWindowState(),
+		cTokenStore:  newCTokenSessionStore(),
 		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
 		edgeSelector: selector,
 	}
@@ -152,6 +154,7 @@ func newKeepAliveHTTPClient() *http.Client {
 
 func newKeepAliveHTTPClientWithSelector() (*http.Client, *edgeRouteSelector) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	baseDialer := (&net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -223,6 +226,7 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 		apiBaseURL:   c.apiBaseURL,
 		createTimeMs: c.createTimeMs,
 		cTokenWindow: c.cTokenWindow,
+		cTokenStore:  c.cTokenStore,
 		timeOffset:   c.timeOffset,
 		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
 		edgeSelector: selector,
@@ -246,6 +250,7 @@ func (c *Client) WithShowBaseURL(baseURL string) *Client {
 		apiBaseURL:   c.apiBaseURL,
 		createTimeMs: c.createTimeMs,
 		cTokenWindow: c.cTokenWindow,
+		cTokenStore:  c.cTokenStore,
 		timeOffset:   c.timeOffset,
 		cookieWarm:   c.cookieWarm,
 		edgeSelector: c.edgeSelector,
@@ -270,6 +275,7 @@ func (c *Client) WithTimeOffset(offset time.Duration) *Client {
 		apiBaseURL:   c.apiBaseURL,
 		createTimeMs: c.createTimeMs,
 		cTokenWindow: c.cTokenWindow,
+		cTokenStore:  c.cTokenStore,
 		timeOffset:   offset,
 		cookieWarm:   c.cookieWarm,
 		edgeSelector: c.edgeSelector,
@@ -316,6 +322,29 @@ func (c *Client) penalizeActiveEdge(endpoint *url.URL) {
 		return
 	}
 	c.edgeSelector.PenalizePrimary(endpoint.Hostname())
+}
+
+func (c *Client) penalizeEndpointURL(rawURL string) {
+	if c == nil || c.edgeSelector == nil {
+		return
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Hostname() == "" {
+		return
+	}
+	c.edgeSelector.PenalizePrimary(parsed.Hostname())
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
+// ResetCTokenSession clears the cached page dwell session for (accountID, projectID)
+// so the next PrepareOrder generates a fresh realistic session.
+func (c *Client) ResetCTokenSession(accountID int64, projectID int64) {
+	if c == nil || c.cTokenStore == nil {
+		return
+	}
+	c.cTokenStore.resetSession(accountID, projectID)
 }
 
 func (c *Client) nowMillis() int64 {
@@ -524,8 +553,27 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 			// projects where the lightweight ticket endpoint is unavailable.
 			payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
 		}
+		if err != nil {
+			// Fallback to an alternate official HTTPS domain's getV2 endpoint
+			// when primary CDN edge nodes return degraded/empty screenList.
+			altBase := "https://www.bilibili.cn"
+			if strings.EqualFold(strings.TrimRight(c.showBaseURL, "/"), altBase) {
+				altBase = "https://www.biligo.com"
+			}
+			altPayload, altErr := c.WithShowBaseURL(altBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+			if altErr == nil {
+				payload, err = altPayload, nil
+			}
+		}
 	} else {
 		payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
+	}
+	if err != nil {
+		// Final fallback: probe /api/ticket/project/infoByDate directly using
+		// known dates extracted from SelectedTickets when project summary endpoints drop screenList.
+		if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
+			payload, err = datePayload, nil
+		}
 	}
 	if err != nil {
 		return nil, 0, err
@@ -651,11 +699,15 @@ func (c *Client) WarmupBaseURL(ctx context.Context, baseURL string, count int) e
 	return nil
 }
 
-// WarmupOrderCookies pre-seeds cookies for hot projects before sale start so
-// PrepareOrder never pays a blocking mall.bilibili.com round-trip on the hot path.
+// WarmupOrderCookies pre-seeds cookies and anchors the per-account cToken
+// page dwell session for hot projects before sale start so PrepareOrder never
+// pays a blocking mall.bilibili.com round-trip or sends a 0-second cToken.
 func (c *Client) WarmupOrderCookies(ctx context.Context, task model.Task, cookie string) {
 	if c == nil || !task.IsHotProject || task.ProjectID <= 0 {
 		return
+	}
+	if c.cTokenStore != nil {
+		c.cTokenStore.warmSession(task.AccountID, task.ProjectID, ticketUserAgent, c.nowMillis())
 	}
 	c.ensureOrderCookies(ctx, task, cookie)
 }
@@ -679,9 +731,13 @@ func (c *Client) PrepareOrder(ctx context.Context, task model.Task, cookie strin
 	}
 	var cTokenSession cTokenSession
 	if task.IsHotProject {
-		ticketCollectionMs := c.nowMillis()
-		cTokenSession = newCTokenSession(task.ProjectID, ticketUserAgent, ticketCollectionMs, c.cTokenWindow)
-		payload["token"] = cTokenSession.generatePrepareAt(ticketCollectionMs)
+		nowMs := c.nowMillis()
+		if c.cTokenStore != nil {
+			cTokenSession = c.cTokenStore.prepareSession(task.AccountID, task.ProjectID, ticketUserAgent, nowMs)
+		} else {
+			cTokenSession = newCTokenSession(task.ProjectID, ticketUserAgent, nowMs, c.cTokenWindow)
+		}
+		payload["token"] = cTokenSession.generatePrepareAt(nowMs)
 	}
 	var response map[string]any
 	endpoint := fmt.Sprintf("%s/api/ticket/order/prepare?project_id=%d", c.showBaseURL, task.ProjectID)
@@ -1014,7 +1070,12 @@ func (c *Client) fetchProjectPayloadV2(ctx context.Context, projectID int64, coo
 		"skuVenueInfo": data["venue_info"],
 		"screenList":   translateV2Screens(data["screen_list"], projectID),
 	}
-	return normalizeNewProjectPayload(translated, projectID)
+	result, err := normalizeNewProjectPayload(translated, projectID)
+	if err != nil {
+		c.penalizeEndpointURL(endpoint)
+		return projectPayload{}, err
+	}
+	return result, nil
 }
 
 func translateV2Screens(raw any, projectID int64) []map[string]any {
@@ -1081,9 +1142,62 @@ func (c *Client) fetchProjectPayloadNew(ctx context.Context, projectID int64, co
 	}
 	data, ok := mapValue(response["data"])
 	if !ok {
+		c.penalizeEndpointURL(c.mallBaseURL + "/mall-search-items/items_detail/info")
 		return projectPayload{}, errors.New("新版项目接口缺少 data")
 	}
-	return normalizeNewProjectPayload(data, projectID)
+	result, err := normalizeNewProjectPayload(data, projectID)
+	if err != nil {
+		c.penalizeEndpointURL(c.mallBaseURL + "/mall-search-items/items_detail/info")
+		return projectPayload{}, err
+	}
+	return result, nil
+}
+
+var selectedTicketDatePattern = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2})\b`)
+
+func (c *Client) fetchProjectPayloadBySelectedDates(ctx context.Context, task model.Task, cookie string) (projectPayload, bool) {
+	if task.ProjectID <= 0 {
+		return projectPayload{}, false
+	}
+	seenDates := make(map[string]struct{})
+	dates := make([]string, 0, len(task.SelectedTickets))
+	for _, ticket := range task.SelectedTickets {
+		for _, candidate := range []string{ticket.ScreenName, ticket.Display} {
+			if match := selectedTicketDatePattern.FindString(candidate); match != "" {
+				if _, exists := seenDates[match]; !exists {
+					seenDates[match] = struct{}{}
+					dates = append(dates, match)
+				}
+				break
+			}
+		}
+	}
+	if len(dates) == 0 {
+		return projectPayload{}, false
+	}
+	var allScreens []map[string]any
+	for _, date := range dates {
+		screens, err := c.fetchScreensByDate(ctx, task.ProjectID, date, cookie)
+		if err != nil || len(screens) == 0 {
+			continue
+		}
+		for _, screen := range screens {
+			if int64Value(screen["project_id"]) == 0 {
+				screen["project_id"] = task.ProjectID
+			}
+		}
+		allScreens = mergeScreensByID(allScreens, screens)
+	}
+	if len(allScreens) == 0 {
+		return projectPayload{}, false
+	}
+	return projectPayload{
+		ID:         task.ProjectID,
+		Name:       task.ProjectName,
+		HotProject: task.IsHotProject,
+		ScreenList: allScreens,
+		SalesDates: dates,
+	}, true
 }
 
 func (c *Client) fetchScreensByDate(ctx context.Context, projectID int64, date string, cookie string) ([]map[string]any, error) {
