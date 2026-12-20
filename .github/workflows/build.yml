@@ -138,6 +138,7 @@ jobs:
             -ldflags="$ldflags" \
             -o "build/bin/biligo${{ matrix.binary_ext }}" \
             ./cmd/server
+          (cd hud && go build -trimpath -ldflags="-s -w" -o "../build/bin/biligo-hud${{ matrix.binary_ext }}" .)
 
       - name: Package Artifact
         id: package
@@ -147,6 +148,7 @@ jobs:
 
           mkdir -p "$package_dir"
           cp "build/bin/biligo${{ matrix.binary_ext }}" "$package_dir/"
+          cp "build/bin/biligo-hud${{ matrix.binary_ext }}" "$package_dir/"
           cp readme.md config.example.yaml "$package_dir/"
           if [ -f LICENSE ]; then
             cp LICENSE "$package_dir/"

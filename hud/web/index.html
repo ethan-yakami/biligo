@@ -237,6 +237,30 @@
     font-weight: 700;
     margin-right: 6px;
   }
+  .pay-timer {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(249, 115, 22, 0.22);
+    color: #fdba74;
+    border: 1px solid rgba(249, 115, 22, 0.45);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    font-weight: 700;
+    margin-right: 6px;
+  }
+  .pay-timer.urgent {
+    background: rgba(239, 68, 68, 0.24);
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.55);
+  }
+  .pay-timer.expired {
+    background: rgba(100, 116, 139, 0.22);
+    color: #94a3b8;
+    border-color: rgba(100, 116, 139, 0.4);
+  }
   .msg-text { color: var(--muted); font-size: 12px; }
   .row-actions {
     display: flex;
@@ -351,8 +375,7 @@
   <header class="topbar">
     <div class="brand">
       <span id="liveDot" class="live-dot"></span>
-      <span>Biligo 实时横条总控台</span>
-      <span class="tiny-tag">只读零侵入</span>
+      <span>Biligo 实时总控台</span>
     </div>
 
     <div class="stats" id="statsBar">
@@ -367,7 +390,7 @@
     <div class="actions">
       <button id="viewBtn" class="btn" title="切换紧凑横条列表 / 极简胶囊横条">视图: 横条列表</button>
       <button id="soundBtn" class="btn active" title="抢到票时播放提示音">🔊 音效开</button>
-      <button id="scanBtn" class="btn active" title="每5秒自动发现本机新开的Biligo端口">动态扫描: 开</button>
+      <button id="scanBtn" class="btn active" title="每3秒自动发现本机 1~65535 全部 Biligo 端口">全端口发现: 开</button>
       <button id="manageBtn" class="btn primary">+ 节点管理</button>
     </div>
   </header>
@@ -378,17 +401,11 @@
 
   <div id="modal" class="modal-backdrop">
     <div class="modal">
-      <h3>动态节点管理（实时生效，无需重启）</h3>
-      <label>批量粘贴添加（支持 Mac / Windows / Linux 任意端口，每行一个）</label>
-      <textarea id="batchInput" placeholder="# 格式：地址:端口 | 标签(可选) | 面板密码(可选)&#10;127.0.0.1:18084 | 本地1号&#10;127.0.0.1:18085 | 本地2号&#10;139.224.174.25:18080 | 阿里云上海-1 | panel_pass"></textarea>
+      <h3>节点管理（本机 1~65535 全端口已默认自动发现）</h3>
+      <label>手动批量添加（可选，每行一个，无需密码）</label>
+      <textarea id="batchInput" placeholder="# 格式：地址:端口 | 标签(可选)&#10;127.0.0.1:9000 | 本地1号&#10;127.0.0.1:8082 | 本地2号"></textarea>
       <div class="modal-hint">
-        提示：跨机监控阿里云 Linux 节点时，若远端开启了本地白名单校验，建议用 SSH 端口转发（如 <code>ssh -N -L 28001:127.0.0.1:18080 root@ECS_IP</code>），然后在这里填 <code>127.0.0.1:28001 | 阿里云-1</code>。
-      </div>
-
-      <label>本机自动扫描端口段（每 5 秒自动发现新启动的端口）</label>
-      <div style="display:flex; gap:6px;">
-        <input type="text" id="scanRangeInput" placeholder="18080-18120,8080" />
-        <button id="saveScanBtn" class="btn">应用并扫描</button>
+        本机启动的任意 Biligo 端口（1~65535）会自动上线，无需配置端口段，也无需任何密码。
       </div>
 
       <div class="modal-footer">
@@ -403,12 +420,24 @@
 
 <script>
 (() => {
-  let state = { nodes: [], scanEnabled: true, scanRange: '18080-18120,8080' };
+  let state = { nodes: [], scanEnabled: true };
   let viewMode = localStorage.getItem('hud_view') || 'list'; // 'list' | 'hud'
   let soundOn = localStorage.getItem('hud_sound') !== '0';
   let activeFilter = 'all';
   const knownWonKeys = new Set();
+  const localWonAtMs = new Map();
   let initializedWonSet = false;
+  const PAY_WINDOW_MS = 10 * 60 * 1000;
+
+  function formatPayCountdown(wonAtMs) {
+    if (!wonAtMs) return null;
+    const remMs = wonAtMs + PAY_WINDOW_MS - Date.now();
+    if (remMs <= 0) return { text: '支付已超时', cls: 'expired' };
+    const totalSec = Math.ceil(remMs / 1000);
+    const m = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const s = String(totalSec % 60).padStart(2, '0');
+    return { text: `剩余 ${m}:${s}`, cls: totalSec <= 120 ? 'urgent' : '' };
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -435,7 +464,7 @@
 
   function classifyRow(node, task) {
     if (!node.online) {
-      return { cat: 'off', cls: 'st-err', label: node.authRequired ? '🔒 需密码' : '🔴 已离线', priority: 1 };
+      return { cat: 'off', cls: 'st-err', label: '🔴 已离线', priority: 1 };
     }
     if (!task) {
       return { cat: 'off', cls: 'st-idle', label: '⚪ 空闲无任务', priority: 6 };
@@ -499,6 +528,11 @@
     for (const r of rows) {
       if (r.meta.cat === 'won') {
         cWon++;
+        if (r.task?.wonAtUnixMs) {
+          localWonAtMs.set(r.key, r.task.wonAtUnixMs);
+        } else if (!localWonAtMs.has(r.key)) {
+          localWonAtMs.set(r.key, Date.now());
+        }
         if (initializedWonSet && !knownWonKeys.has(r.key)) {
           newlyWon = true;
         }
@@ -522,21 +556,22 @@
     $('viewBtn').classList.toggle('active', viewMode === 'hud');
     $('soundBtn').textContent = soundOn ? '🔊 音效开' : '🔇 音效关';
     $('soundBtn').classList.toggle('active', soundOn);
-    $('scanBtn').textContent = state.scanEnabled ? '动态扫描: 开' : '动态扫描: 关';
+    $('scanBtn').textContent = state.scanEnabled ? '全端口发现: 开' : '全端口发现: 关';
     $('scanBtn').classList.toggle('active', !!state.scanEnabled);
 
     const filtered = activeFilter === 'all' ? rows : rows.filter(r => r.meta.cat === activeFilter);
     const container = $('container');
 
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="empty-state">暂无匹配端口（当前动态扫描范围：<code>${escapeHTML(state.scanRange)}</code>，启动任意 Biligo 端口后 5 秒内自动出现，或点右上角「+ 节点管理」手动添加）</div>`;
+      container.innerHTML = `<div class="empty-state">暂无运行中的 Biligo 端口（已自动监听本机 1~65535 全端口，启动任意端口后 3 秒内自动出现）</div>`;
       return;
     }
 
     if (viewMode === 'hud') {
       container.innerHTML = `<div class="hud-strip">${filtered.map(r => {
         const who = r.task ? (r.task.buyerNames || r.task.accountName || r.task.taskName || '未命名') : (r.node.online ? '空闲' : '离线');
-        const extra = r.meta.cat === 'won' && r.task?.orderId ? ` · #${r.task.orderId.slice(-6)}` : '';
+        const cd = r.meta.cat === 'won' ? formatPayCountdown(localWonAtMs.get(r.key)) : null;
+        const extra = cd ? ` · ${cd.text}` : (r.meta.cat === 'won' && r.task?.orderId ? ` · #${r.task.orderId.slice(-6)}` : '');
         return `<a class="hud-pill ${r.meta.cls}" href="${escapeHTML(r.node.url)}" target="_blank" title="${escapeHTML(r.node.url + ' | ' + (r.task?.lastMessage || r.node.error || ''))}">
           <span class="hud-port">${escapeHTML(r.node.label)}</span>
           <span class="hud-who">${escapeHTML(who)}</span>
@@ -553,6 +588,8 @@
       const whoSub = t && t.accountName && t.buyerNames && t.accountName !== t.buyerNames ? `(${t.accountName})` : '';
       const ticket = t ? (t.ticketDisplay || t.projectName || '--') : (n.online ? '无运行任务' : (n.error || '未连接'));
       const orderHtml = (t && t.orderId) ? `<span class="order-chip">订单 ${escapeHTML(t.orderId)}</span>` : '';
+      const cd = r.meta.cat === 'won' ? formatPayCountdown(localWonAtMs.get(r.key)) : null;
+      const timerHtml = cd ? `<span class="pay-timer ${cd.cls}" data-won-key="${escapeHTML(r.key)}">⏱ ${escapeHTML(cd.text)}</span>` : '';
       const msg = t ? (t.lastMessage || '') : (n.error || '');
       const sseTag = n.sseConnected ? '<span class="tiny-tag sse">SSE</span>' : '';
       const silenceTag = n.inRushSilence ? '<span class="tiny-tag silence">冲刺静默</span>' : '';
@@ -571,7 +608,7 @@
           <span class="who-sub">${escapeHTML(whoSub)}</span>
         </div>
         <div class="ticket-cell" title="${escapeHTML(ticket)}">${escapeHTML(ticket)}</div>
-        <div class="msg-cell" title="${escapeHTML(msg)}">${orderHtml}<span class="msg-text">${escapeHTML(msg)}</span></div>
+        <div class="msg-cell" title="${escapeHTML(msg)}">${timerHtml}${orderHtml}<span class="msg-text">${escapeHTML(msg)}</span></div>
         <div class="row-actions">
           ${payBtn}
           <a class="btn" href="${escapeHTML(n.url)}" target="_blank">↗ 打开</a>
@@ -613,7 +650,6 @@
   });
 
   $('manageBtn').addEventListener('click', () => {
-    $('scanRangeInput').value = state.scanRange || '18080-18120,8080';
     $('modal').classList.add('open');
   });
   $('closeModalBtn').addEventListener('click', () => $('modal').classList.remove('open'));
@@ -633,15 +669,15 @@
     $('modal').classList.remove('open');
   });
 
-  $('saveScanBtn').addEventListener('click', async () => {
-    const range = $('scanRangeInput').value.trim();
-    await fetch('/api/scan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: true, range, now: true })
+  setInterval(() => {
+    if (localWonAtMs.size === 0) return;
+    document.querySelectorAll('.pay-timer[data-won-key]').forEach((el) => {
+      const cd = formatPayCountdown(localWonAtMs.get(el.dataset.wonKey));
+      if (!cd) return;
+      el.textContent = '⏱ ' + cd.text;
+      el.className = 'pay-timer' + (cd.cls ? ' ' + cd.cls : '');
     });
-    $('modal').classList.remove('open');
-  });
+  }, 1000);
 
   $('container').addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-remove]');

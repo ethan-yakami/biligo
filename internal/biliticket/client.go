@@ -62,17 +62,45 @@ type cookieWarmState struct {
 	seeded map[string]string
 }
 
+type screenListMemory struct {
+	mu            sync.RWMutex
+	degradedUntil map[int64]time.Time
+}
+
+func (m *screenListMemory) isDegraded(projectID int64) bool {
+	if m == nil || projectID <= 0 {
+		return false
+	}
+	m.mu.RLock()
+	until, ok := m.degradedUntil[projectID]
+	m.mu.RUnlock()
+	return ok && time.Now().Before(until)
+}
+
+func (m *screenListMemory) markDegraded(projectID int64, d time.Duration) {
+	if m == nil || projectID <= 0 || d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.degradedUntil == nil {
+		m.degradedUntil = make(map[int64]time.Time)
+	}
+	m.degradedUntil[projectID] = time.Now().Add(d)
+	m.mu.Unlock()
+}
+
 type Client struct {
-	httpClient   *http.Client
-	showBaseURL  string
-	mallBaseURL  string
-	apiBaseURL   string
-	createTimeMs int64
-	cTokenWindow cTokenBrowserWindowState
-	cTokenStore  *cTokenSessionStore
-	timeOffset   time.Duration
-	cookieWarm   *cookieWarmState
-	edgeSelector *edgeRouteSelector
+	httpClient    *http.Client
+	showBaseURL   string
+	mallBaseURL   string
+	apiBaseURL    string
+	createTimeMs  int64
+	cTokenWindow  cTokenBrowserWindowState
+	cTokenStore   *cTokenSessionStore
+	timeOffset    time.Duration
+	cookieWarm    *cookieWarmState
+	edgeSelector  *edgeRouteSelector
+	screenListMem *screenListMemory
 }
 
 type OrderPrepareResult struct {
@@ -140,10 +168,11 @@ func NewClient(httpClient *http.Client) *Client {
 		mallBaseURL:  defaultMallBaseURL,
 		apiBaseURL:   defaultAPIBaseURL,
 		createTimeMs: time.Now().UnixMilli(),
-		cTokenWindow: generateCTokenBrowserWindowState(),
-		cTokenStore:  newCTokenSessionStore(),
-		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
-		edgeSelector: selector,
+		cTokenWindow:  generateCTokenBrowserWindowState(),
+		cTokenStore:   newCTokenSessionStore(),
+		cookieWarm:    &cookieWarmState{warmed: make(map[int64]bool)},
+		edgeSelector:  selector,
+		screenListMem: &screenListMemory{degradedUntil: make(map[int64]time.Time)},
 	}
 }
 
@@ -227,9 +256,10 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 		createTimeMs: c.createTimeMs,
 		cTokenWindow: c.cTokenWindow,
 		cTokenStore:  c.cTokenStore,
-		timeOffset:   c.timeOffset,
-		cookieWarm:   &cookieWarmState{warmed: make(map[int64]bool)},
-		edgeSelector: selector,
+		timeOffset:    c.timeOffset,
+		cookieWarm:    &cookieWarmState{warmed: make(map[int64]bool)},
+		edgeSelector:  selector,
+		screenListMem: c.screenListMem,
 	}
 }
 
@@ -252,8 +282,9 @@ func (c *Client) WithShowBaseURL(baseURL string) *Client {
 		cTokenWindow: c.cTokenWindow,
 		cTokenStore:  c.cTokenStore,
 		timeOffset:   c.timeOffset,
-		cookieWarm:   c.cookieWarm,
-		edgeSelector: c.edgeSelector,
+		cookieWarm:    c.cookieWarm,
+		edgeSelector:  c.edgeSelector,
+		screenListMem: c.screenListMem,
 	}
 	next.mirrorCookiesToBase(baseURL, c.cookieMirrorSourceBaseURLs(c.showBaseURL)...)
 	return next
@@ -276,9 +307,10 @@ func (c *Client) WithTimeOffset(offset time.Duration) *Client {
 		createTimeMs: c.createTimeMs,
 		cTokenWindow: c.cTokenWindow,
 		cTokenStore:  c.cTokenStore,
-		timeOffset:   offset,
-		cookieWarm:   c.cookieWarm,
-		edgeSelector: c.edgeSelector,
+		timeOffset:    offset,
+		cookieWarm:    c.cookieWarm,
+		edgeSelector:  c.edgeSelector,
+		screenListMem: c.screenListMem,
 	}
 }
 
@@ -546,33 +578,44 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 
 	var payload projectPayload
 	var err error
-	if c.supportsTicketNativeProjectEndpoint() {
-		payload, err = c.fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
-		if err != nil {
-			// Keep the existing mall endpoint as a compatibility path for
-			// projects where the lightweight ticket endpoint is unavailable.
+	// Strictly restock-only fast-path: if primary project endpoints recently dropped
+	// screenList for this project, go straight to infoByDate for 60s instead of
+	// wasting 3 failed requests per poll. Never affects opening rush (Prepare/Create).
+	if c.screenListMem.isDegraded(task.ProjectID) {
+		if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
+			payload, err = datePayload, nil
+		}
+	}
+	if payload.ID == 0 {
+		if c.supportsTicketNativeProjectEndpoint() {
+			payload, err = c.fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+			if err != nil {
+				// Keep the existing mall endpoint as a compatibility path for
+				// projects where the lightweight ticket endpoint is unavailable.
+				payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
+			}
+			if err != nil {
+				// Fallback to an alternate official HTTPS domain's getV2 endpoint
+				// when primary CDN edge nodes return degraded/empty screenList.
+				altBase := "https://www.bilibili.cn"
+				if strings.EqualFold(strings.TrimRight(c.showBaseURL, "/"), altBase) {
+					altBase = "https://www.biligo.com"
+				}
+				altPayload, altErr := c.WithShowBaseURL(altBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+				if altErr == nil {
+					payload, err = altPayload, nil
+				}
+			}
+		} else {
 			payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
 		}
 		if err != nil {
-			// Fallback to an alternate official HTTPS domain's getV2 endpoint
-			// when primary CDN edge nodes return degraded/empty screenList.
-			altBase := "https://www.bilibili.cn"
-			if strings.EqualFold(strings.TrimRight(c.showBaseURL, "/"), altBase) {
-				altBase = "https://www.biligo.com"
+			// Final fallback: probe /api/ticket/project/infoByDate directly using
+			// known dates extracted from SelectedTickets when project summary endpoints drop screenList.
+			if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
+				payload, err = datePayload, nil
+				c.screenListMem.markDegraded(task.ProjectID, 60*time.Second)
 			}
-			altPayload, altErr := c.WithShowBaseURL(altBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
-			if altErr == nil {
-				payload, err = altPayload, nil
-			}
-		}
-	} else {
-		payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
-	}
-	if err != nil {
-		// Final fallback: probe /api/ticket/project/infoByDate directly using
-		// known dates extracted from SelectedTickets when project summary endpoints drop screenList.
-		if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
-			payload, err = datePayload, nil
 		}
 	}
 	if err != nil {

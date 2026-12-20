@@ -202,7 +202,7 @@ const taskForm = reactive<TaskInput>({
   taskMode: 'rush_restock',
   durationMode: 'unlimited',
   selectedTickets: [],
-  rushDurationSeconds: 35,
+  rushDurationSeconds: 30,
   orderType: 1,
   payMoney: 0,
   buyerInfo: [],
@@ -1107,7 +1107,7 @@ function resetTaskForm() {
     taskMode: 'rush_restock',
     durationMode: 'unlimited',
     selectedTickets: [],
-    rushDurationSeconds: 35,
+    rushDurationSeconds: 30,
     orderType: 1,
     payMoney: 0,
     buyerInfo: [],
@@ -1149,7 +1149,7 @@ function editTask(task: Task) {
     taskMode: task.taskMode || 'rush',
     durationMode: task.durationMode || 'limited',
     selectedTickets: task.selectedTickets ?? [],
-    rushDurationSeconds: task.rushDurationSeconds || 35,
+    rushDurationSeconds: task.rushDurationSeconds || 30,
     orderType: task.orderType,
     payMoney: task.payMoney,
     buyerInfo: task.buyerInfo ?? [],
@@ -1274,7 +1274,7 @@ function clearSelectedTicketFields() {
     linkId: 0,
     isHotProject: false,
     selectedTickets: [],
-    rushDurationSeconds: 35,
+    rushDurationSeconds: 30,
     payMoney: 0,
     endAt: '',
   })
@@ -1315,7 +1315,7 @@ function normalizeTaskModeFields() {
   }
   applySelectedRestockTickets()
   if (taskForm.rushDurationSeconds <= 0) {
-    taskForm.rushDurationSeconds = 35
+    taskForm.rushDurationSeconds = 30
   }
   if (taskForm.durationMode !== 'unlimited') {
     taskForm.durationMode = 'limited'
@@ -1642,7 +1642,7 @@ function taskTicketSummary(task: Task) {
     const suffix = names.length > 2 ? ` 等 ${names.length} 个` : `${names.length} 个`
     if (task.taskMode === 'rush_restock') {
       const rush = task.ticketDisplay || `${task.sessionName || '-'} / ${task.ticketLevel || '-'}`
-      return `抢票：${rush}；${task.rushDurationSeconds || 35} 秒后回流：${preview}（${suffix}）`
+      return `抢票：${rush}；${task.rushDurationSeconds || 30} 秒后回流：${preview}（${suffix}）`
     }
     const current = task.ticketDisplay ? `；当前：${task.ticketDisplay}` : ''
     return `回流票种：${preview}（${suffix}）${current}`
@@ -2262,7 +2262,7 @@ function timeSyncSummary(task: Task) {
     const sync = task.timeSyncedAt
       ? `${timeSyncStrategyLabel(task.timeSyncStrategy)} · offset ${(task.timeOffsetMillis || 0) >= 0 ? '+' : ''}${task.timeOffsetMillis || 0}ms`
       : `${timeSyncStrategyLabel(task.timeSyncStrategy)} · 未同步`
-    return `抢票+回流 · ${task.rushDurationSeconds || 35}秒后切换 · ${restock} · ${sync}`
+    return `抢票+回流 · ${task.rushDurationSeconds || 30}秒后切换 · ${restock} · ${sync}`
   }
   if (!task.timeSyncedAt) {
     return `${timeSyncStrategyLabel(task.timeSyncStrategy)} · 未同步`

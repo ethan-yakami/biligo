@@ -16,7 +16,6 @@ import (
 
 	"github.com/fdcs99/biligo/internal/applog"
 	"github.com/fdcs99/biligo/internal/model"
-	"github.com/fdcs99/biligo/internal/panelauth"
 	proxynet "github.com/fdcs99/biligo/internal/proxy"
 	"github.com/fdcs99/biligo/internal/store"
 	"github.com/gin-gonic/gin"
@@ -72,7 +71,7 @@ func TestDeleteTaskWritesLog(t *testing.T) {
 	}
 }
 
-func TestPanelAuthProtectsAPIs(t *testing.T) {
+func TestPanelAPIsWorkWithoutPassword(t *testing.T) {
 	taskStore, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -93,13 +92,6 @@ func TestPanelAuthProtectsAPIs(t *testing.T) {
 	router.ServeHTTP(resp, req)
 	if resp.Code != http.StatusOK {
 		t.Fatalf("tasks without token status = %d, want 200", resp.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/api/panel-auth/session", nil)
-	resp = httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("session status = %d, body = %s", resp.Code, resp.Body.String())
 	}
 }
 
@@ -323,7 +315,6 @@ func TestNotificationAPIs(t *testing.T) {
 	sender := &fakeNotificationSender{}
 	router := NewRouter(
 		taskStore,
-		panelauth.NewManager("panel-secret", 24*time.Hour),
 		applog.NewWithWriter([]string{"none"}, nil),
 		WithNotificationSender(sender),
 	)
@@ -568,7 +559,7 @@ func TestProxyAPIsAndBusyGuard(t *testing.T) {
 	}
 }
 
-func TestPanelAuthLogsLoginLogoutAndTaskLogs(t *testing.T) {
+func TestTaskLogsSyncWithoutPanelAuth(t *testing.T) {
 	taskStore, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -578,13 +569,8 @@ func TestPanelAuthLogsLoginLogoutAndTaskLogs(t *testing.T) {
 	var out bytes.Buffer
 	router := NewRouter(
 		taskStore,
-		panelauth.NewManager("panel-secret", 24*time.Hour),
 		applog.NewWithWriter([]string{"info", "warn", "error"}, &out),
 	)
-	token := loginTestPanel(t, router, "panel-secret")
-	if !strings.Contains(out.String(), "[INFO] 面板登录成功") {
-		t.Fatalf("login log missing: %q", out.String())
-	}
 
 	task, err := taskStore.CreateTask(context.Background(), model.TaskInput{
 		Name:               "待删除任务",
@@ -604,7 +590,6 @@ func TestPanelAuthLogsLoginLogoutAndTaskLogs(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodDelete, "/api/tasks/1", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
 	resp := httptest.NewRecorder()
 	router.ServeHTTP(resp, req)
 	if resp.Code != http.StatusNoContent {
@@ -612,17 +597,6 @@ func TestPanelAuthLogsLoginLogoutAndTaskLogs(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "[WARN] 任务日志实时同步：任务 1：任务已删除："+task.Name+"。") {
 		t.Fatalf("task log sync missing: %q", out.String())
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/api/panel-auth/logout", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp = httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-	if resp.Code != http.StatusNoContent {
-		t.Fatalf("logout status = %d, body = %s", resp.Code, resp.Body.String())
-	}
-	if !strings.Contains(out.String(), "[INFO] 面板退出登录成功") {
-		t.Fatalf("logout log missing: %q", out.String())
 	}
 }
 
@@ -646,7 +620,6 @@ func TestWebUIRoutesDoNotInterceptAPI(t *testing.T) {
 
 	router := NewRouter(
 		taskStore,
-		panelauth.NewManager("panel-secret", 24*time.Hour),
 		applog.NewWithWriter([]string{"none"}, nil),
 		WithWebFS(fstest.MapFS{
 			"index.html":    {Data: []byte("<html><body>Biligo App</body></html>")},
@@ -698,26 +671,10 @@ func TestWebUIRoutesDoNotInterceptAPI(t *testing.T) {
 }
 
 func newTestRouter(taskStore *store.Store) *gin.Engine {
-	return NewRouter(taskStore, panelauth.NewManager("panel-secret", 24*time.Hour), applog.NewWithWriter([]string{"none"}, nil))
+	return NewRouter(taskStore, applog.NewWithWriter([]string{"none"}, nil))
 }
 
 func loginTestPanel(t *testing.T, router *gin.Engine, password string) string {
 	t.Helper()
-
-	req := httptest.NewRequest(http.MethodPost, "/api/panel-auth/login", bytes.NewBufferString(`{"password":"`+password+`"}`))
-	req.Header.Set("Content-Type", "application/json")
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("login status = %d, body = %s", resp.Code, resp.Body.String())
-	}
-
-	var auth model.PanelAuthResponse
-	if err := json.Unmarshal(resp.Body.Bytes(), &auth); err != nil {
-		t.Fatalf("decode login response: %v", err)
-	}
-	if auth.Token == "" || auth.ExpiresAt == "" {
-		t.Fatalf("unexpected login response: %#v", auth)
-	}
-	return auth.Token
+	return ""
 }

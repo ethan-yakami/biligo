@@ -21,6 +21,7 @@ const (
 type Client struct {
 	httpClient *http.Client
 	endpoint   string
+	ntpServers []string
 }
 
 type Result struct {
@@ -50,7 +51,9 @@ type timestampResponse struct {
 }
 
 func NewClient(httpClient *http.Client) *Client {
-	return NewClientWithEndpoint(httpClient, DefaultEndpoint)
+	c := NewClientWithEndpoint(httpClient, DefaultEndpoint)
+	c.ntpServers = append([]string(nil), defaultNTPServers...)
+	return c
 }
 
 func NewClientWithEndpoint(httpClient *http.Client, endpoint string) *Client {
@@ -90,10 +93,18 @@ func (c *Client) Sync(ctx context.Context) (Result, error) {
 	return Aggregate(samples)
 }
 
-// SyncPrecise warms the keep-alive connection first to eliminate cold TCP/TLS
-// handshake asymmetry, then collects 5 samples and averages the 3 lowest-RTT
-// samples (NTP minimum-delay filter).
+// SyncPrecise uses independent multi-server RFC 5905 NTP (4-timestamp minimum-delay
+// filter) when enabled, and falls back seamlessly to the warmed HTTPS timestamp
+// endpoint if UDP 123 is unavailable. Always targets exact T+0ms (0ms lead time).
 func (c *Client) SyncPrecise(ctx context.Context) (Result, error) {
+	if len(c.ntpServers) > 0 {
+		ntpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		res, err := syncNTPMultiServer(ntpCtx, c.ntpServers)
+		cancel()
+		if err == nil {
+			return res, nil
+		}
+	}
 	_, _ = c.sample(ctx)
 	samples := make([]Sample, 0, defaultSamples)
 	for i := 0; i < defaultSamples; i++ {

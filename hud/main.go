@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,16 +28,14 @@ var webFS embed.FS
 
 // NodeConfig represents one monitored Biligo endpoint (local or remote).
 type NodeConfig struct {
-	ID       string `json:"id"`
-	URL      string `json:"url"`
-	Label    string `json:"label"`
-	Password string `json:"password,omitempty"`
-	Auto     bool   `json:"auto,omitempty"`
+	ID    string `json:"id"`
+	URL   string `json:"url"`
+	Label string `json:"label"`
+	Auto  bool   `json:"auto,omitempty"`
 }
 
 type PersistedConfig struct {
 	ScanEnabled bool         `json:"scanEnabled"`
-	ScanRange   string       `json:"scanRange"`
 	Nodes       []NodeConfig `json:"nodes"`
 }
 
@@ -91,6 +88,7 @@ type TaskSnapshot struct {
 	TaskMode      string `json:"taskMode"`
 	Status        string `json:"status"`
 	Won           bool   `json:"won"`
+	WonAtUnixMs   int64  `json:"wonAtUnixMs,omitempty"`
 	OrderID       string `json:"orderId"`
 	PayURL        string `json:"payUrl"`
 	LastMessage   string `json:"lastMessage"`
@@ -104,7 +102,6 @@ type NodeSnapshot struct {
 	Label         string         `json:"label"`
 	Auto          bool           `json:"auto"`
 	Online        bool           `json:"online"`
-	AuthRequired  bool           `json:"authRequired"`
 	SSEConnected  bool           `json:"sseConnected"`
 	InRushSilence bool           `json:"inRushSilence"`
 	Error         string         `json:"error,omitempty"`
@@ -115,7 +112,6 @@ type NodeSnapshot struct {
 type HubState struct {
 	GeneratedAt string         `json:"generatedAt"`
 	ScanEnabled bool           `json:"scanEnabled"`
-	ScanRange   string         `json:"scanRange"`
 	Nodes       []NodeSnapshot `json:"nodes"`
 }
 
@@ -124,7 +120,6 @@ type nodeEntry struct {
 	cancel   context.CancelFunc
 	mu       sync.RWMutex
 	online   bool
-	authReq  bool
 	sseConn  bool
 	silence  bool
 	errMsg   string
@@ -132,7 +127,7 @@ type nodeEntry struct {
 	accounts map[int64]BiligoAccount
 	tasks    map[int64]BiligoTask
 	logLevel map[int64]string
-	token    string
+	wonAt    map[int64]int64
 }
 
 func (e *nodeEntry) snapshot() NodeSnapshot {
@@ -145,7 +140,6 @@ func (e *nodeEntry) snapshot() NodeSnapshot {
 		Label:         e.cfg.Label,
 		Auto:          e.cfg.Auto,
 		Online:        e.online,
-		AuthRequired:  e.authReq,
 		SSEConnected:  e.sseConn,
 		InRushSilence: e.silence,
 		Error:         e.errMsg,
@@ -169,6 +163,10 @@ func (e *nodeEntry) snapshot() NodeSnapshot {
 		buyers := extractBuyerNames(t)
 		ticket := firstNonEmpty(t.TicketDisplay, strings.TrimSpace(t.SessionName+" "+t.TicketLevel))
 		won := isWonStatus(t.Status) || strings.TrimSpace(t.OrderID) != ""
+		wonAtMs := e.wonAt[t.ID]
+		if won && wonAtMs == 0 {
+			wonAtMs = parseTaskTimeUnixMs(t.UpdatedAt)
+		}
 		snap.Tasks = append(snap.Tasks, TaskSnapshot{
 			TaskID:        t.ID,
 			TaskName:      t.Name,
@@ -180,6 +178,7 @@ func (e *nodeEntry) snapshot() NodeSnapshot {
 			TaskMode:      t.TaskMode,
 			Status:        t.Status,
 			Won:           won,
+			WonAtUnixMs:   wonAtMs,
 			OrderID:       t.OrderID,
 			PayURL:        t.PayURL,
 			LastMessage:   t.LastMessage,
@@ -238,6 +237,19 @@ func isWonStatus(status string) bool {
 	}
 }
 
+func parseTaskTimeUnixMs(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if parsed, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return parsed.UnixMilli()
+		}
+	}
+	return 0
+}
+
 func extractBuyerNames(t BiligoTask) string {
 	names := make([]string, 0, len(t.BuyerInfo)+1)
 	seen := map[string]struct{}{}
@@ -271,7 +283,7 @@ type Hub struct {
 	configPath  string
 	configMtime time.Time
 	scanEnabled bool
-	scanRange   string
+	selfPort    int
 	entries     map[string]*nodeEntry // keyed by normalized URL
 
 	subMu       sync.Mutex
@@ -283,7 +295,7 @@ type Hub struct {
 	sseClient *http.Client
 }
 
-func NewHub(configPath string, scanEnabled bool, scanRange string) *Hub {
+func NewHub(configPath string, scanEnabled bool, selfPort int) *Hub {
 	directTransport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 1500 * time.Millisecond, KeepAlive: 30 * time.Second}).DialContext,
@@ -303,7 +315,7 @@ func NewHub(configPath string, scanEnabled bool, scanRange string) *Hub {
 	h := &Hub{
 		configPath:  configPath,
 		scanEnabled: scanEnabled,
-		scanRange:   scanRange,
+		selfPort:    selfPort,
 		entries:     make(map[string]*nodeEntry),
 		subscribers: make(map[int]chan []byte),
 		notifyCh:    make(chan struct{}, 1),
@@ -386,7 +398,6 @@ func (h *Hub) Snapshot() HubState {
 	return HubState{
 		GeneratedAt: time.Now().Format("15:04:05"),
 		ScanEnabled: h.scanEnabled,
-		ScanRange:   h.scanRange,
 		Nodes:       nodes,
 	}
 }
@@ -419,8 +430,8 @@ func normalizeNodeURL(raw string) (string, string, error) {
 }
 
 // ParseBatchNodes parses lines like:
-//   127.0.0.1:18084 | 本地1号 | mypass
-//   http://139.224.174.25:18080 | 阿里云上海
+//   127.0.0.1:9000 | 本地1号
+//   http://192.168.1.20:8080
 func ParseBatchNodes(raw string) []NodeConfig {
 	lines := strings.Split(raw, "\n")
 	out := make([]NodeConfig, 0, len(lines))
@@ -444,16 +455,11 @@ func ParseBatchNodes(raw string) []NodeConfig {
 		if len(parts) >= 2 && strings.TrimSpace(parts[1]) != "" {
 			label = strings.TrimSpace(parts[1])
 		}
-		pwd := ""
-		if len(parts) >= 3 {
-			pwd = strings.TrimSpace(parts[2])
-		}
 		out = append(out, NodeConfig{
-			ID:       normURL,
-			URL:      normURL,
-			Label:    label,
-			Password: pwd,
-			Auto:     false,
+			ID:    normURL,
+			URL:   normURL,
+			Label: label,
+			Auto:  false,
 		})
 	}
 	return out
@@ -472,7 +478,6 @@ func (h *Hub) UpsertNode(cfg NodeConfig, persist bool) bool {
 
 	h.mu.Lock()
 	if existing, ok := h.entries[normURL]; ok {
-		// Upgrade auto node to manual if manually added, or update label/password
 		changed := false
 		if !cfg.Auto && existing.cfg.Auto {
 			existing.cfg.Auto = false
@@ -480,13 +485,6 @@ func (h *Hub) UpsertNode(cfg NodeConfig, persist bool) bool {
 		}
 		if cfg.Label != "" && cfg.Label != existing.cfg.Label && !cfg.Auto {
 			existing.cfg.Label = cfg.Label
-			changed = true
-		}
-		if cfg.Password != "" && cfg.Password != existing.cfg.Password {
-			existing.cfg.Password = cfg.Password
-			existing.mu.Lock()
-			existing.token = ""
-			existing.mu.Unlock()
 			changed = true
 		}
 		h.mu.Unlock()
@@ -506,6 +504,7 @@ func (h *Hub) UpsertNode(cfg NodeConfig, persist bool) bool {
 		accounts: make(map[int64]BiligoAccount),
 		tasks:    make(map[int64]BiligoTask),
 		logLevel: make(map[int64]string),
+		wonAt:    make(map[int64]int64),
 	}
 	h.entries[normURL] = entry
 	h.mu.Unlock()
@@ -535,12 +534,9 @@ func (h *Hub) RemoveNode(id string, persist bool) bool {
 	return true
 }
 
-func (h *Hub) SetScanConfig(enabled bool, scanRange string) {
+func (h *Hub) SetScanEnabled(enabled bool) {
 	h.mu.Lock()
 	h.scanEnabled = enabled
-	if strings.TrimSpace(scanRange) != "" {
-		h.scanRange = strings.TrimSpace(scanRange)
-	}
 	h.mu.Unlock()
 	h.saveConfigFile()
 	h.triggerBroadcast()
@@ -564,9 +560,6 @@ func (h *Hub) loadConfigFile() {
 	}
 	h.mu.Lock()
 	h.configMtime = info.ModTime()
-	if persisted.ScanRange != "" {
-		h.scanRange = persisted.ScanRange
-	}
 	h.scanEnabled = persisted.ScanEnabled
 	h.mu.Unlock()
 	for _, n := range persisted.Nodes {
@@ -582,7 +575,6 @@ func (h *Hub) saveConfigFile() {
 	h.mu.RLock()
 	persisted := PersistedConfig{
 		ScanEnabled: h.scanEnabled,
-		ScanRange:   h.scanRange,
 		Nodes:       make([]NodeConfig, 0),
 	}
 	for _, entry := range h.entries {
@@ -649,54 +641,18 @@ func (h *Hub) checkConfigFileHotReload() {
 	h.loadConfigFile()
 }
 
-func parsePortRange(spec string) []int {
-	ports := make([]int, 0, 64)
-	seen := map[int]struct{}{}
-	addPort := func(p int) {
-		if p < 1 || p > 65535 {
-			return
-		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			ports = append(ports, p)
-		}
-	}
-	for _, token := range strings.Split(spec, ",") {
-		token = strings.TrimSpace(token)
-		if token == "" {
-			continue
-		}
-		if strings.Contains(token, "-") {
-			parts := strings.SplitN(token, "-", 2)
-			start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
-			end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err1 == nil && err2 == nil && end >= start {
-				if end-start > 200 {
-					end = start + 200
-				}
-				for p := start; p <= end; p++ {
-					addPort(p)
-				}
-			}
-		} else if p, err := strconv.Atoi(token); err == nil {
-			addPort(p)
-		}
-	}
-	return ports
-}
-
-// ScanLocalPorts performs ultra-lightweight TCP probes on localhost and only sends 1 /api/health
-// check on newly discovered open ports to verify it is a Biligo instance.
+// ScanLocalPorts discovers every open TCP LISTEN port (1~65535) via the OS
+// kernel listening table and checks /api/health only on newly discovered ports.
 func (h *Hub) ScanLocalPorts(ctx context.Context) int {
 	h.mu.RLock()
-	rangeSpec := h.scanRange
+	selfPort := h.selfPort
 	existing := make(map[string]bool, len(h.entries))
 	for urlStr := range h.entries {
 		existing[urlStr] = true
 	}
 	h.mu.RUnlock()
 
-	ports := parsePortRange(rangeSpec)
+	ports := discoverLocalListeningPorts(ctx, selfPort)
 	if len(ports) == 0 {
 		return 0
 	}
@@ -720,11 +676,6 @@ func (h *Hub) ScanLocalPorts(ctx context.Context) int {
 			case <-ctx.Done():
 				return
 			}
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", p), 50*time.Millisecond)
-			if err != nil {
-				return
-			}
-			_ = conn.Close()
 			if !h.isBiligoHealth(ctx, u) {
 				return
 			}
@@ -832,66 +783,16 @@ func (h *Hub) watchNode(ctx context.Context, entry *nodeEntry) {
 	}
 }
 
-func (h *Hub) ensureLoginToken(ctx context.Context, entry *nodeEntry) (string, error) {
-	entry.mu.RLock()
-	tok := entry.token
-	pwd := entry.cfg.Password
-	baseURL := entry.cfg.URL
-	entry.mu.RUnlock()
-	if tok != "" || pwd == "" {
-		return tok, nil
-	}
-	payload, _ := json.Marshal(map[string]string{"password": pwd})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/panel-auth/login", bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := h.apiClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("面板登录失败(HTTP %d)", resp.StatusCode)
-	}
-	var out struct {
-		Token string `json:"token"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	entry.mu.Lock()
-	entry.token = out.Token
-	entry.authReq = false
-	entry.mu.Unlock()
-	return out.Token, nil
-}
-
 func (h *Hub) doReadJSON(ctx context.Context, entry *nodeEntry, path string, dest any) (int, error) {
-	tok, err := h.ensureLoginToken(ctx, entry)
-	if err != nil {
-		return 401, err
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.cfg.URL+path, nil)
 	if err != nil {
 		return 0, err
 	}
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
 	resp, err := h.apiClient.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		entry.mu.Lock()
-		entry.token = ""
-		entry.authReq = true
-		entry.mu.Unlock()
-		return resp.StatusCode, fmt.Errorf("需要面板密码")
-	}
 	if resp.StatusCode == http.StatusForbidden {
 		return resp.StatusCode, fmt.Errorf("HTTP 403（跨机请用 SSH 端口转发）")
 	}
@@ -916,7 +817,6 @@ func (h *Hub) syncNodeOnce(ctx context.Context, entry *nodeEntry) error {
 
 	entry.mu.Lock()
 	entry.online = true
-	entry.authReq = false
 	entry.errMsg = ""
 	entry.lastSeen = time.Now()
 	accMap := make(map[int64]BiligoAccount, len(accounts))
@@ -926,8 +826,20 @@ func (h *Hub) syncNodeOnce(ctx context.Context, entry *nodeEntry) error {
 	entry.accounts = accMap
 
 	taskMap := make(map[int64]BiligoTask, len(tasks))
+	nowMs := time.Now().UnixMilli()
 	for _, t := range tasks {
 		taskMap[t.ID] = t
+		if isWonStatus(t.Status) || strings.TrimSpace(t.OrderID) != "" {
+			if entry.wonAt[t.ID] == 0 {
+				if parsed := parseTaskTimeUnixMs(t.UpdatedAt); parsed > 0 {
+					entry.wonAt[t.ID] = parsed
+				} else {
+					entry.wonAt[t.ID] = nowMs
+				}
+			}
+		} else {
+			delete(entry.wonAt, t.ID)
+		}
 	}
 	entry.tasks = taskMap
 	entry.mu.Unlock()
@@ -963,14 +875,7 @@ func (h *Hub) runSSELoop(ctx context.Context, entry *nodeEntry) {
 }
 
 func (h *Hub) streamNodeSSE(ctx context.Context, entry *nodeEntry) error {
-	tok, err := h.ensureLoginToken(ctx, entry)
-	if err != nil {
-		return err
-	}
 	sseURL := entry.cfg.URL + "/api/events"
-	if tok != "" {
-		sseURL += "?token=" + url.QueryEscape(tok)
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sseURL, nil)
 	if err != nil {
 		return err
@@ -1042,6 +947,13 @@ func (h *Hub) applySSEEvent(entry *nodeEntry, eventName string, payload []byte) 
 		entry.online = true
 		entry.lastSeen = time.Now()
 		entry.tasks[task.ID] = task
+		if isWonStatus(task.Status) || strings.TrimSpace(task.OrderID) != "" {
+			if entry.wonAt[task.ID] == 0 {
+				entry.wonAt[task.ID] = time.Now().UnixMilli()
+			}
+		} else {
+			delete(entry.wonAt, task.ID)
+		}
 		entry.mu.Unlock()
 		h.triggerBroadcast()
 	case "log.created":
@@ -1175,7 +1087,6 @@ func (h *Hub) HTTPHandler() http.Handler {
 		h.mu.RLock()
 		out := PersistedConfig{
 			ScanEnabled: h.scanEnabled,
-			ScanRange:   h.scanRange,
 			Nodes:       make([]NodeConfig, 0),
 		}
 		for _, e := range h.entries {
@@ -1196,28 +1107,23 @@ func (h *Hub) HTTPHandler() http.Handler {
 			return
 		}
 		var req struct {
-			Enabled *bool  `json:"enabled"`
-			Range   string `json:"range"`
-			Now     bool   `json:"now"`
+			Enabled *bool `json:"enabled"`
+			Now     bool  `json:"now"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		h.mu.RLock()
 		en := h.scanEnabled
-		rg := h.scanRange
 		h.mu.RUnlock()
 		if req.Enabled != nil {
 			en = *req.Enabled
 		}
-		if strings.TrimSpace(req.Range) != "" {
-			rg = strings.TrimSpace(req.Range)
-		}
-		h.SetScanConfig(en, rg)
+		h.SetScanEnabled(en)
 		found := 0
 		if req.Now || en {
 			found = h.ScanLocalPorts(r.Context())
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"found": found, "scanEnabled": en, "scanRange": rg})
+		_ = json.NewEncoder(w).Encode(map[string]any{"found": found, "scanEnabled": en})
 	})
 
 	return mux
@@ -1239,13 +1145,12 @@ func openBrowser(u string) {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:19000", "HUD listen address")
 	nodesFile := flag.String("nodes", "nodes.json", "Path to persistent nodes.json (hot-reloaded)")
-	scanRange := flag.String("scan", "18080-18120,8080", "Localhost port range for dynamic auto-discovery (empty to disable)")
-	scanInterval := flag.Duration("scan-interval", 5*time.Second, "Dynamic port discovery interval")
+	autoScan := flag.Bool("scan", true, "Auto-discover all local listening Biligo ports (1-65535)")
+	scanInterval := flag.Duration("scan-interval", 3*time.Second, "Dynamic port discovery interval")
 	autoOpen := flag.Bool("open", false, "Open browser automatically on start")
 	flag.Parse()
 
-	scanEnabled := strings.TrimSpace(*scanRange) != ""
-	hub := NewHub(*nodesFile, scanEnabled, *scanRange)
+	hub := NewHub(*nodesFile, *autoScan, listenAddrPort(*addr))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	hub.StartDynamicWatcher(ctx, *scanInterval)
@@ -1255,7 +1160,7 @@ func main() {
 		Handler: hub.HTTPHandler(),
 	}
 	urlStr := "http://" + *addr
-	log.Printf("Biligo HUD 实时横条总控台已启动：%s（自动发现：%v %s，只读零侵入模式）", urlStr, scanEnabled, *scanRange)
+	log.Printf("Biligo 总控台已启动：%s（本机 1~65535 全端口自动发现：%v）", urlStr, *autoScan)
 	if *autoOpen {
 		go func() {
 			time.Sleep(300 * time.Millisecond)

@@ -45,7 +45,7 @@ const (
 	BWSTaskModeScheduled = "scheduled"
 	BWSTaskModeImmediate = "immediate"
 
-	DefaultRushDurationSeconds = 35
+	DefaultRushDurationSeconds = 30
 	DefaultProxyAPIPullTimes   = 1
 	MaxProxyAPIPullTimes       = 20
 )
@@ -157,15 +157,6 @@ type AccountVerifyResponse struct {
 	Username  string   `json:"username,omitempty"`
 	Message   string   `json:"message"`
 	Account   *Account `json:"account,omitempty"`
-}
-
-type PanelLoginInput struct {
-	Password string `json:"password"`
-}
-
-type PanelAuthResponse struct {
-	Token     string `json:"token,omitempty"`
-	ExpiresAt string `json:"expiresAt"`
 }
 
 type Notification struct {

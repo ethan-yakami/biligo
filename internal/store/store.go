@@ -18,6 +18,7 @@ import (
 type Store struct {
 	db            *sql.DB
 	taskConfigSeq atomic.Uint64
+	logBatcher    *platformLogBatcher
 }
 
 func (s *Store) TaskConfigVersion() uint64 {
@@ -48,11 +49,16 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	applyPlatformSQLitePragmas(context.Background(), db)
+	store.logBatcher = newPlatformLogBatcher(db)
 
 	return store, nil
 }
 
 func (s *Store) Close() error {
+	if s.logBatcher != nil {
+		s.logBatcher.close()
+	}
 	return s.db.Close()
 }
 
@@ -134,7 +140,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			account_id INTEGER NOT NULL DEFAULT 0,
 			proxy_group_id INTEGER NOT NULL DEFAULT 0,
 			proxy_mode TEXT NOT NULL DEFAULT 'round_robin',
-			super_mode INTEGER NOT NULL DEFAULT 0,
+			super_mode INTEGER NOT NULL DEFAULT 1,
 			super_mode_base TEXT NOT NULL DEFAULT '',
 			project_id INTEGER NOT NULL DEFAULT 0,
 			project_name TEXT NOT NULL DEFAULT '',
@@ -151,7 +157,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			task_mode TEXT NOT NULL DEFAULT 'rush',
 			duration_mode TEXT NOT NULL DEFAULT 'limited',
 			selected_tickets TEXT NOT NULL DEFAULT '[]',
-			rush_duration_seconds INTEGER NOT NULL DEFAULT 600,
+			rush_duration_seconds INTEGER NOT NULL DEFAULT 30,
 			order_type INTEGER NOT NULL DEFAULT 1,
 			pay_money INTEGER NOT NULL DEFAULT 0,
 			buyer_info TEXT NOT NULL DEFAULT '[]',
@@ -230,7 +236,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "tasks", "proxy_mode", "TEXT NOT NULL DEFAULT 'round_robin'"); err != nil {
 		return err
 	}
-	if err := s.ensureColumn(ctx, "tasks", "super_mode", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+	if err := s.ensureColumn(ctx, "tasks", "super_mode", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return err
 	}
 	if err := s.ensureColumn(ctx, "tasks", "super_mode_base", "TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -1361,7 +1367,7 @@ func (s *Store) AddTaskLog(ctx context.Context, taskID int64, level string, mess
 	result, err := s.db.ExecContext(ctx, `
 		INSERT INTO task_logs (task_id, level, message, created_at)
 		VALUES (?, ?, ?, ?)
-	`, taskID, level, message, nowText())
+	`, taskID, level, message, nowLogText())
 	if err != nil {
 		return model.TaskLog{}, err
 	}
@@ -1370,6 +1376,29 @@ func (s *Store) AddTaskLog(ctx context.Context, taskID int64, level string, mess
 		return model.TaskLog{}, err
 	}
 	return s.GetTaskLog(ctx, id)
+}
+
+// AddTaskLogQueued enqueues the log on Linux's ordered batch writer (0-block hot path),
+// and falls back to synchronous AddTaskLog on non-Linux or if the queue is full.
+func (s *Store) AddTaskLogQueued(taskID int64, level string, message string, onSaved func(model.TaskLog)) {
+	if s == nil {
+		return
+	}
+	if s.logBatcher != nil && s.logBatcher.enqueue(queuedLogItem{
+		taskID:    taskID,
+		level:     level,
+		message:   message,
+		createdAt: nowLogText(),
+		onSaved:   onSaved,
+	}) {
+		return
+	}
+	go func() {
+		log, err := s.AddTaskLog(context.Background(), taskID, level, message)
+		if err == nil && onSaved != nil {
+			onSaved(log)
+		}
+	}()
 }
 
 func (s *Store) GetTaskLog(ctx context.Context, id int64) (model.TaskLog, error) {

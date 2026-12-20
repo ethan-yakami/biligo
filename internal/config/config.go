@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,13 +10,11 @@ import (
 )
 
 type Config struct {
-	Server                 ServerConfig   `yaml:"server"`
-	Database               DatabaseConfig `yaml:"database"`
-	Auth                   AuthConfig     `yaml:"auth"`
-	Logging                LoggingConfig  `yaml:"logging"`
-	Path                   string         `yaml:"-"`
-	GeneratedConfigFile    bool           `yaml:"-"`
-	GeneratedPanelPassword string         `yaml:"-"`
+	Server              ServerConfig   `yaml:"server"`
+	Database            DatabaseConfig `yaml:"database"`
+	Logging             LoggingConfig  `yaml:"logging"`
+	Path                string         `yaml:"-"`
+	GeneratedConfigFile bool           `yaml:"-"`
 }
 
 type ServerConfig struct {
@@ -27,10 +23,6 @@ type ServerConfig struct {
 
 type DatabaseConfig struct {
 	Path string `yaml:"path"`
-}
-
-type AuthConfig struct {
-	Password string `yaml:"password"`
 }
 
 type LoggingConfig struct {
@@ -82,11 +74,6 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 
-	envPanelPassword := strings.TrimSpace(os.Getenv("BILIGO_PANEL_PASSWORD"))
-	if envPanelPassword != "" {
-		cfg.Auth.Password = envPanelPassword
-	}
-
 	if cfg.Server.Addr == "" {
 		cfg.Server.Addr = ":8080"
 	}
@@ -117,27 +104,6 @@ func Load(path string) (Config, error) {
 	}
 
 	return cfg, nil
-}
-
-func ReadPanelPassword(path string) (string, error) {
-	if path == "" {
-		path = os.Getenv("BILIGO_CONFIG")
-	}
-	if path == "" {
-		path = "config.yaml"
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return "", err
-	}
-	if envPanelPassword := strings.TrimSpace(os.Getenv("BILIGO_PANEL_PASSWORD")); envPanelPassword != "" {
-		return envPanelPassword, nil
-	}
-	return strings.TrimSpace(cfg.Auth.Password), nil
 }
 
 func (levels *LogLevels) UnmarshalYAML(value *yaml.Node) error {
@@ -179,14 +145,6 @@ func normalizeLogColor(raw string) string {
 	default:
 		return "auto"
 	}
-}
-
-func generatePanelPassword() (string, error) {
-	var raw [18]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
 func writeConfig(path string, cfg Config) error {

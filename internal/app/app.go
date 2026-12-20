@@ -11,13 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/fdcs99/biligo/internal/applog"
 	"github.com/fdcs99/biligo/internal/bwsrunner"
 	"github.com/fdcs99/biligo/internal/config"
 	"github.com/fdcs99/biligo/internal/httpapi"
-	"github.com/fdcs99/biligo/internal/panelauth"
 	"github.com/fdcs99/biligo/internal/runner"
 	"github.com/fdcs99/biligo/internal/store"
 	"github.com/fdcs99/biligo/internal/webui"
@@ -41,10 +39,9 @@ type App struct {
 	status        Status
 	lastErr       error
 	runtime       *runtimeState
-	panelURL      string
-	cfgPath       string
-	logPath       string
-	panelPassword string
+	panelURL string
+	cfgPath  string
+	logPath  string
 }
 
 type runtimeState struct {
@@ -88,7 +85,6 @@ func (a *App) Start(ctx context.Context) error {
 	}
 	a.status = StatusStarting
 	a.lastErr = nil
-	a.panelPassword = ""
 	consoleWriter := a.consoleWriter
 	configPath := a.configPath
 	a.mu.Unlock()
@@ -112,7 +108,6 @@ func (a *App) Start(ctx context.Context) error {
 	a.panelURL = panelURL(runtime.cfg.Server.Addr)
 	a.cfgPath = runtime.cfg.Path
 	a.logPath = runtime.cfg.Logging.File.Path
-	a.panelPassword = runtime.cfg.Auth.Password
 	a.mu.Unlock()
 
 	runtime.logger.Infof("Biligo 服务监听 %s。", runtime.cfg.Server.Addr)
@@ -190,21 +185,6 @@ func (a *App) LogPath() string {
 	return "logs/biligo.log"
 }
 
-func (a *App) PanelPassword() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.panelPassword
-}
-
-func (a *App) GeneratedPanelPassword() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.runtime == nil {
-		return ""
-	}
-	return a.runtime.cfg.GeneratedPanelPassword
-}
-
 func (a *App) Logger() *applog.Logger {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -267,9 +247,6 @@ func newRuntime(ctx context.Context, configPath string, consoleWriter io.Writer)
 	if cfg.GeneratedConfigFile {
 		logger.Infof("配置文件已自动生成：%s", cfg.Path)
 	}
-	if cfg.GeneratedPanelPassword != "" {
-		logger.Infof("面板登录密码已生成并写入 %s：%s", cfg.Path, cfg.GeneratedPanelPassword)
-	}
 
 	var routerOptions []httpapi.RouterOption
 	if webui.Embedded() {
@@ -309,7 +286,7 @@ func newRuntime(ctx context.Context, configPath string, consoleWriter io.Writer)
 		logger.Warnf("启动时自动停止 %d 个上次未结束 BWS 预约任务。", len(pausedBWSTasks))
 	}
 
-	httpRuntime := httpapi.NewRuntime(db, panelauth.NewManager(cfg.Auth.Password, 24*time.Hour), logger, routerOptions...)
+	httpRuntime := httpapi.NewRuntime(db, logger, routerOptions...)
 	return &runtimeState{
 		cfg:        cfg,
 		logFile:    logFile,

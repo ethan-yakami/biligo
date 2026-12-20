@@ -34,11 +34,12 @@ type PreciseTimeSynchronizer interface {
 }
 
 type Manager struct {
-	store    *store.Store
-	ticket   *biliticket.Client
-	timeSync TimeSynchronizer
-	hub      *events.Hub
-	notifier *notify.Service
+	store      *store.Store
+	ticket     *biliticket.Client
+	timeSync   TimeSynchronizer
+	hub        *events.Hub
+	notifier   *notify.Service
+	restockBus *restockPollBus
 
 	mu      sync.Mutex
 	running map[int64]context.CancelFunc
@@ -67,36 +68,37 @@ const (
 	restockKeepAliveTimeout             = 2 * time.Second
 	restockTimeSyncInterval             = 30 * time.Minute
 	restockHeartbeatLogInterval         = time.Minute
-	restockCreatePacing                 = 55 * time.Millisecond
-	restockCreateMaxInFlight            = 3
+	restockCreatePacing                 = 190 * time.Millisecond // 回流克制点射节拍，避免单域名 429 自杀
+	restockCreateMaxInFlight            = 1                      // 回流单线程精准点射，保住首枪满格令牌
+	restock429CooldownWait              = 350 * time.Millisecond // 回流遇 429 无干净域名可切时的令牌回血退避
 	restockInventoryMissLimit           = 2
 	restockHotWaveDuration              = 30 * time.Second
-	restockHotWaveMinInterval           = 350 * time.Millisecond
+	restockHotWaveMinInterval           = 450 * time.Millisecond
 	restockBlockedTicketMaxCooldown     = 400 * time.Millisecond
-	openingHighDensityWindow            = 10 * time.Second       // 开售前 10 秒全程高密度压制窗口
-	openingPhaseADuration               = 3 * time.Second        // 0~3 秒核心破冰期（最高密度）
-	openingPhaseAPrepareTimeout         = 900 * time.Millisecond // 前 3 秒 prepare 短超时熔断，防单包卡死
-	openingPhaseACreateTimeout          = 1800 * time.Millisecond // 前 3 秒 createV2 单枪超时，兼顾建单事务耗时与防卡死
+	openingHighDensityWindow            = 25 * time.Second       // 开售前 25 秒持续高密度压制窗口（配合 SuperMode 3 域名轮换）
+	openingPhaseADuration               = 8 * time.Second        // 0~8 秒核心破冰期（最高有效密度）
+	openingPhaseAPrepareTimeout         = 400 * time.Millisecond // 前 8 秒 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
+	openingPhaseACreateTimeout          = 1800 * time.Millisecond // 前 8 秒 createV2 单枪超时，兼顾建单事务耗时与防卡死
 	preparedTokenMaxReuseAge            = 2500 * time.Millisecond // 同一域名遇 429 复用 prepare token 的最大存活时间
 	preparedTokenMaxReuseBatches        = 1                      // 同一 prepare token 最多打 1 轮，避免拿着脏 ptoken 跨轮连撞
-	superModeRateLimitSwitchThreshold   = 2                      // 单批遇 >=2 次 429 立即截断死尾并零等待轮换下一个已预热 HTTPS 域名
+	superModeRateLimitSwitchThreshold   = 1                      // SuperMode 开启时单枪遇 429 立即截断死尾并 0 等待切换下一个已预热域名
 	superMode412CooldownDuration        = 90 * time.Second       // 单域名触发 412 后的冷却隔离时间
-	allDomains429CooldownWait           = 220 * time.Millisecond // 全域名均触发 429 时的短换气退避，对齐下一秒令牌窗口
+	allDomains429CooldownWait           = 320 * time.Millisecond // 全域名均触发 429 时的换气退避，防止累计 429 撞破 412 红线
 	softBlockRetryWait                  = 240 * time.Millisecond // 900001/900002/221 软风控换 token+换域名后的短退避
 	hybridSoldOutEarlyExitMinElapsed    = 12 * time.Second       // 混合模式开售满 12 秒后才允许售罄早退
 	hybridSoldOutEarlyExitStreak        = 3                      // 连续确认 3 次库存不足即提前转入回流
-	hybridNoProxy412EarlyExitStreak     = 3                      // 无代理且无可切健康域名时连续 412 熔断阈值
-	burstGCGuardMaxDuration             = 12 * time.Second       // 冲刺期禁 GC 兜底恢复时间
+	hybridNoProxy412EarlyExitStreak     = 2                      // 无代理且无可切健康域名时连续 412 提前熔断保护 IP
+	burstGCGuardMaxDuration             = 28 * time.Second       // 冲刺期禁 GC 兜底恢复时间
 	burstGCMemoryLimitBytes             = 512 << 20              // 禁 GC 期间 512MB 内存硬上限兜底
-	openingBurstCreateAttempts          = 5                      // 第 1 轮首发波：5 枪错峰排枪
-	openingRound1Pacing                 = 60 * time.Millisecond  // 第 1 轮固定排枪节拍（第 1→2 枪锁定 60ms）
-	openingRound1MaxInFlight            = 3                      // 第 1 轮 HTTP/2 最大在途并发数
-	openingPhaseAPacing                 = 75 * time.Millisecond  // 0~3s 破冰期排枪节拍
-	openingPhaseAMaxInFlight            = 2                      // 0~3s 最大在途并发数
-	openingPhaseARoundWait              = 65 * time.Millisecond  // 0~3s 跨轮 re-prepare 间隔
-	openingPhaseBPacing                 = 105 * time.Millisecond // 3~10s 持续高压期排枪节拍
-	openingPhaseBMaxInFlight            = 2                      // 3~10s 最大在途并发数
-	openingPhaseBRoundWait              = 110 * time.Millisecond // 3~10s 跨轮 re-prepare 间隔
+	openingBurstCreateAttempts          = 4                      // 第 1 轮首发波：4 枪错峰排枪
+	openingRound1Pacing                 = 75 * time.Millisecond  // 第 1 轮排枪节拍
+	openingRound1MaxInFlight            = 2                      // 第 1 轮 HTTP/2 最大在途并发数
+	openingPhaseAPacing                 = 90 * time.Millisecond  // 0~8s 破冰期排枪节拍（配合 3 域名交错）
+	openingPhaseAMaxInFlight            = 2                      // 0~8s 最大在途并发数
+	openingPhaseARoundWait              = 95 * time.Millisecond  // 0~8s 跨轮 re-prepare 间隔
+	openingPhaseBPacing                 = 160 * time.Millisecond // 8~25s 持续高压期排枪节拍
+	openingPhaseBMaxInFlight            = 2                      // 8~25s 最大在途并发数
+	openingPhaseBRoundWait              = 160 * time.Millisecond // 8~25s 跨轮 re-prepare 间隔
 	openingBurstPrepareRetryWait        = 40 * time.Millisecond  // 前 10 秒 prepare 瞬时拥堵极短重试间隔
 	openingBurstCreateRetryWait         = 40 * time.Millisecond  // 常规非 429 瞬时失败的微间隔
 	openingBurstCreate429RetryWait      = 75 * time.Millisecond  // 10s 后遇 429 的单线程短退避
@@ -128,12 +130,13 @@ func NewManagerWithTimeSync(store *store.Store, ticket *biliticket.Client, hub *
 		timeSync = timesync.NewClient(nil)
 	}
 	return &Manager{
-		store:    store,
-		ticket:   ticket,
-		timeSync: timeSync,
-		hub:      hub,
-		notifier: notify.NewService(store, nil, hub),
-		running:  map[int64]context.CancelFunc{},
+		store:      store,
+		ticket:     ticket,
+		timeSync:   timeSync,
+		hub:        hub,
+		notifier:   notify.NewService(store, nil, hub),
+		restockBus: newRestockPollBus(),
+		running:    map[int64]context.CancelFunc{},
 	}
 }
 
@@ -476,15 +479,15 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		cancelEnrich()
 	}
 
+	saleStartTime, _ := parseTaskTime(task.SaleStart)
 	keepAliveCtx, stopKeepAlive := context.WithCancel(ctx)
 	defer stopKeepAlive()
-	go m.runRestockKeepAlive(keepAliveCtx, taskID, proxyRuntime, superRuntime)
+	go m.runRestockKeepAlive(keepAliveCtx, taskID, proxyRuntime, superRuntime, saleStartTime, timeOffset)
 
 	lastHeartbeatLog := time.Time{}
 	lastHeartbeatMessage := ""
 	blockedRestockUntil := make(map[string]time.Time)
 	hotWaveUntil := time.Time{}
-	saleStartTime, _ := parseTaskTime(task.SaleStart)
 	cachedTask := task
 	cachedVersion := m.store.TaskConfigVersion()
 
@@ -541,10 +544,12 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		}
 		checkedAt := checkedAtText()
 		checkStartedAt := time.Now()
-		effectiveInterval := restockEffectivePollInterval(interval, hotWaveUntil, saleStartTime, nowWithOffset(timeOffset))
+		effectiveInterval := applyRestockPollJitter(restockEffectivePollInterval(interval, hotWaveUntil, saleStartTime, nowWithOffset(timeOffset)))
 
 		checkCtx, cancelCheck := context.WithTimeout(ctx, restockCheckTimeout)
-		availableOptions, checkedCount, err := m.ticket.CheckSelectedTicketsStatusFastAll(checkCtx, latestTask, cookie)
+		availableOptions, checkedCount, err := m.restockBus.Check(checkCtx, latestTask, func(c context.Context) ([]model.TicketOption, int, error) {
+			return m.ticket.CheckSelectedTicketsStatusFastAll(c, latestTask, cookie)
+		})
 		cancelCheck()
 		if err != nil {
 			message := formatRetryMessage("票种状态检测失败：" + err.Error())
@@ -581,8 +586,11 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 					}
 				}(option, latestTask.Quantity, checkedAt)
 				attemptResult := m.runRestockOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, matchedTask, timeOffset)
-				if attemptResult == orderAttemptRetryDetection && key != "" {
-					blockedRestockUntil[key] = time.Now().Add(minDuration(effectiveInterval, restockBlockedTicketMaxCooldown))
+				if attemptResult == orderAttemptRetryDetection {
+					m.restockBus.Invalidate(latestTask)
+					if key != "" {
+						blockedRestockUntil[key] = time.Now().Add(minDuration(effectiveInterval, restockBlockedTicketMaxCooldown))
+					}
 				}
 				switch attemptResult {
 				case orderAttemptFinished, orderAttemptStopped:
@@ -731,13 +739,40 @@ func maxInt(value int, fallback int) int {
 	return fallback
 }
 
-func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime) {
+func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, saleStart time.Time, timeOffset time.Duration) {
 	if m.ticket == nil {
 		return
 	}
-	ticker := time.NewTicker(restockKeepAliveInterval)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	lastKeepAlive := time.Now()
 	lastEdgeRefresh := time.Now()
+	prewarmedWave := make(map[time.Duration]bool)
+	doWarmup := func() {
+		keepCtx, cancel := context.WithTimeout(ctx, restockKeepAliveTimeout)
+		_ = m.ticket.WarmupShow(keepCtx, 1)
+		if superRuntime != nil {
+			for _, baseURL := range superRuntime.baseURLs {
+				if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+					continue
+				}
+				_ = m.ticket.WarmupBaseURL(keepCtx, baseURL, 1)
+			}
+		}
+		if proxyRuntime != nil && proxyRuntime.client != nil {
+			_ = proxyRuntime.client.WarmupShow(keepCtx, 1)
+			if superRuntime != nil {
+				for _, baseURL := range superRuntime.baseURLs {
+					if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+						continue
+					}
+					_ = proxyRuntime.client.WarmupBaseURL(keepCtx, baseURL, 1)
+				}
+			}
+		}
+		cancel()
+		lastKeepAlive = time.Now()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -747,20 +782,21 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 				m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
 				lastEdgeRefresh = time.Now()
 			}
-			keepCtx, cancel := context.WithTimeout(ctx, restockKeepAliveTimeout)
-			_ = m.ticket.WarmupShow(keepCtx, 1)
-			if superRuntime != nil {
-				for _, baseURL := range superRuntime.baseURLs {
-					if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-						continue
+			// Zero-risk pre-warm 10s before T+5m / T+10m / T+15m unpaid order release waves
+			waveTriggered := false
+			if !saleStart.IsZero() {
+				elapsed := nowWithOffset(timeOffset).Sub(saleStart)
+				for _, wave := range []time.Duration{5 * time.Minute, 10 * time.Minute, 15 * time.Minute} {
+					if !prewarmedWave[wave] && elapsed >= wave-15*time.Second && elapsed <= wave-2*time.Second {
+						prewarmedWave[wave] = true
+						waveTriggered = true
+						break
 					}
-					_ = m.ticket.WarmupBaseURL(keepCtx, baseURL, 1)
 				}
 			}
-			if proxyRuntime != nil && proxyRuntime.client != nil {
-				_ = proxyRuntime.client.WarmupShow(keepCtx, 1)
+			if waveTriggered || time.Since(lastKeepAlive) >= restockKeepAliveInterval {
+				doWarmup()
 			}
-			cancel()
 		}
 	}
 }
@@ -845,9 +881,10 @@ type staggeredCreateOutcome struct {
 }
 
 type staggeredCreateOptions struct {
-	reusePrepared       bool
-	stopOnInventoryMiss bool
-	attemptTimeout      time.Duration
+	reusePrepared          bool
+	stopOnInventoryMiss    bool
+	attemptTimeout         time.Duration
+	rateLimitStopThreshold int
 }
 
 func (m *Manager) runStaggeredCreateBatch(ctx context.Context, client *biliticket.Client, task model.Task, cookie string, prepared biliticket.OrderPrepareResult, maxAttempts int, pacing time.Duration, maxInFlight int, deadlineExceeded func() bool) staggeredCreateOutcome {
@@ -1017,7 +1054,11 @@ launchLoop:
 				outcome.lastFailedMessage = "创建订单失败：" + createErr.Error()
 				if isCreateRateLimited(result, createErr) {
 					outcome.rateLimitedCount++
-					if outcome.rateLimitedCount >= superModeRateLimitSwitchThreshold {
+					stopThreshold := opts.rateLimitStopThreshold
+					if stopThreshold <= 0 {
+						stopThreshold = 2
+					}
+					if outcome.rateLimitedCount >= stopThreshold {
 						stopLaunching()
 					}
 				} else if biliticket.HTTPStatusCode(createErr) == 0 {
@@ -1151,7 +1192,8 @@ orderLoop:
 				if inHighDensity && !isCreateRisk(biliticket.OrderCreateResult{}, err) {
 					if inPhaseA && superRuntime != nil {
 						if switched, from, to := superRuntime.switchNextHTTPS(); switched {
-							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("前 3 秒准备订单异常/超时，自动切换已预热 HTTPS 域名：%s -> %s。", from, to))
+							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("前 8 秒准备订单异常/超时，0 等待切换已预热 HTTPS 域名：%s -> %s。", from, to))
+							continue
 						}
 					}
 					prepareRetryWait := minDuration(interval, openingBurstPrepareRetryWait)
@@ -1184,9 +1226,14 @@ orderLoop:
 
 		if plan.active && plan.maxInFlight > 1 {
 			activePreparedBatches++
+			rlThreshold := 2
+			if superRuntime != nil {
+				rlThreshold = superModeRateLimitSwitchThreshold
+			}
 			batchOpts := staggeredCreateOptions{
-				reusePrepared:       reusingPrepared,
-				stopOnInventoryMiss: false,
+				reusePrepared:          reusingPrepared,
+				stopOnInventoryMiss:    false,
+				rateLimitStopThreshold: rlThreshold,
 			}
 			if time.Since(flowStartedAt) < openingPhaseADuration {
 				batchOpts.attemptTimeout = openingPhaseACreateTimeout
@@ -1275,14 +1322,14 @@ orderLoop:
 					consecutiveSoldOut = 0
 					clear(rateLimitedDomains)
 				}
-				if outcome.tokenInvalidated || outcome.rateLimitedCount >= superModeRateLimitSwitchThreshold {
+				if outcome.tokenInvalidated || outcome.rateLimitedCount >= rlThreshold {
 					clearActivePrepared()
 				}
 				// Tier B / Tier C adaptive 429 handling: zero-wait pivot to a clean
 				// pre-warmed HTTPS domain; only breathe briefly when all domains are throttled.
 				domainSwitchedClean := false
 				allDomainsThrottled := false
-				if outcome.rateLimitedCount >= superModeRateLimitSwitchThreshold {
+				if outcome.rateLimitedCount >= rlThreshold {
 					if superRuntime != nil {
 						rateLimitedDomains[currentBaseURL] = struct{}{}
 						if switched, from, to := superRuntime.switchNextHTTPS(); switched {
@@ -1737,9 +1784,14 @@ prepareLoop:
 
 		if plan.active && plan.maxInFlight > 1 {
 			activePreparedBatches++
+			rlThreshold := 2
+			if superRuntime != nil {
+				rlThreshold = superModeRateLimitSwitchThreshold
+			}
 			batchOpts := staggeredCreateOptions{
-				reusePrepared:       reusingPrepared,
-				stopOnInventoryMiss: false,
+				reusePrepared:          reusingPrepared,
+				stopOnInventoryMiss:    false,
+				rateLimitStopThreshold: rlThreshold,
 			}
 			if time.Since(flowStartedAt) < openingPhaseADuration {
 				batchOpts.attemptTimeout = openingPhaseACreateTimeout
@@ -2063,7 +2115,7 @@ prepareLoop:
 			clear(restockRateLimitedDomains)
 		}
 		restockNeedCooldown := false
-		if outcome.rateLimitedCount >= superModeRateLimitSwitchThreshold {
+		if outcome.rateLimitedCount > 0 {
 			if superRuntime != nil {
 				restockRateLimitedDomains[currentBaseURL] = struct{}{}
 				if switched, from, to := superRuntime.switchNextHTTPS(); switched {
@@ -2077,7 +2129,8 @@ prepareLoop:
 					restockNeedCooldown = true
 					clear(restockRateLimitedDomains)
 				}
-			} else if outcome.attemptsDispatched > 0 && outcome.rateLimitedCount >= outcome.attemptsDispatched {
+			} else {
+				// Fix 0ms 429 death-spiral: ANY 429 without a clean domain switch must breathe.
 				restockNeedCooldown = true
 			}
 		}
@@ -2087,7 +2140,7 @@ prepareLoop:
 		}
 		m.setRuntimeWithCheckedAt(taskID, "running", formatRetryMessage(outcome.lastFailedMessage), "warn", checkedAt)
 		if restockNeedCooldown {
-			if !m.wait(ctx, allDomains429CooldownWait) {
+			if !m.wait(ctx, restock429CooldownWait) {
 				return orderAttemptStopped
 			}
 		}
@@ -2856,12 +2909,9 @@ func (m *Manager) appendTaskLogAsync(taskID int64, level string, message string)
 	if m.store == nil || taskID <= 0 || strings.TrimSpace(message) == "" {
 		return
 	}
-	go func() {
-		log, err := m.store.AddTaskLog(context.Background(), taskID, level, message)
-		if err == nil {
-			m.publishLog(log)
-		}
-	}()
+	m.store.AddTaskLogQueued(taskID, level, message, func(log model.TaskLog) {
+		m.publishLog(log)
+	})
 }
 
 func (m *Manager) wait(ctx context.Context, duration time.Duration) bool {

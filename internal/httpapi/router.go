@@ -23,7 +23,6 @@ import (
 	"github.com/fdcs99/biligo/internal/events"
 	"github.com/fdcs99/biligo/internal/model"
 	"github.com/fdcs99/biligo/internal/notify"
-	"github.com/fdcs99/biligo/internal/panelauth"
 	proxynet "github.com/fdcs99/biligo/internal/proxy"
 	"github.com/fdcs99/biligo/internal/runner"
 	"github.com/fdcs99/biligo/internal/store"
@@ -38,7 +37,6 @@ type Handler struct {
 	hub       *events.Hub
 	runner    *runner.Manager
 	bwsRunner *bwsrunner.Manager
-	panel     *panelauth.Manager
 	logger    *applog.Logger
 	notify    notify.Sender
 }
@@ -74,11 +72,11 @@ func WithNotificationSender(sender notify.Sender) RouterOption {
 	}
 }
 
-func NewRouter(store *store.Store, panel *panelauth.Manager, logger *applog.Logger, opts ...RouterOption) *gin.Engine {
-	return NewRuntime(store, panel, logger, opts...).Router
+func NewRouter(store *store.Store, logger *applog.Logger, opts ...RouterOption) *gin.Engine {
+	return NewRuntime(store, logger, opts...).Router
 }
 
-func NewRuntime(store *store.Store, panel *panelauth.Manager, logger *applog.Logger, opts ...RouterOption) Runtime {
+func NewRuntime(store *store.Store, logger *applog.Logger, opts ...RouterOption) Runtime {
 	gin.SetMode(gin.ReleaseMode)
 	var options RouterOptions
 	for _, opt := range opts {
@@ -88,9 +86,6 @@ func NewRuntime(store *store.Store, panel *panelauth.Manager, logger *applog.Log
 	router := gin.New()
 	router.Use(localPanelOnly())
 	router.Use(recovery(logger))
-	if panel == nil {
-		panel = panelauth.NewManager("", 24*time.Hour)
-	}
 
 	hub := events.NewHub(logger)
 	ticket := biliticket.NewClient(nil)
@@ -110,80 +105,71 @@ func NewRuntime(store *store.Store, panel *panelauth.Manager, logger *applog.Log
 		hub:       hub,
 		runner:    runnerManager,
 		bwsRunner: bwsRunnerManager,
-		panel:     panel,
 		logger:    logger,
 		notify:    notificationSender,
 	}
 	api := router.Group("/api")
 	{
 		api.GET("/health", handler.health)
-		api.POST("/panel-auth/login", handler.panelLogin)
 
-		protected := api.Group("")
-		protected.Use(handler.requirePanelAuth())
-		{
-			protected.GET("/panel-auth/session", handler.panelSession)
-			protected.POST("/panel-auth/logout", handler.panelLogout)
+		api.GET("/events", handler.events)
+		api.GET("/auth/session", handler.sessionSummary)
+		api.POST("/auth/qr/start", handler.startQRLogin)
+		api.POST("/auth/qr/poll", handler.pollQRLogin)
+		api.POST("/auth/cookie-login", handler.cookieLogin)
 
-			protected.GET("/events", handler.events)
-			protected.GET("/auth/session", handler.sessionSummary)
-			protected.POST("/auth/qr/start", handler.startQRLogin)
-			protected.POST("/auth/qr/poll", handler.pollQRLogin)
-			protected.POST("/auth/cookie-login", handler.cookieLogin)
+		api.GET("/accounts", handler.listAccounts)
+		api.POST("/accounts", handler.createAccount)
+		api.POST("/accounts/export", handler.exportAccounts)
+		api.POST("/accounts/import", handler.importAccounts)
+		api.PUT("/accounts/:id", handler.updateAccount)
+		api.GET("/accounts/:id/cookie", handler.accountCookie)
+		api.POST("/accounts/:id/verify", handler.verifyAccount)
+		api.DELETE("/accounts/:id", handler.deleteAccount)
 
-			protected.GET("/accounts", handler.listAccounts)
-			protected.POST("/accounts", handler.createAccount)
-			protected.POST("/accounts/export", handler.exportAccounts)
-			protected.POST("/accounts/import", handler.importAccounts)
-			protected.PUT("/accounts/:id", handler.updateAccount)
-			protected.GET("/accounts/:id/cookie", handler.accountCookie)
-			protected.POST("/accounts/:id/verify", handler.verifyAccount)
-			protected.DELETE("/accounts/:id", handler.deleteAccount)
+		api.GET("/ticket-projects/history", handler.listTicketProjectHistory)
+		api.POST("/ticket-projects/fetch", handler.fetchTicketProject)
+		api.POST("/ticket-projects/account-context", handler.fetchTicketAccountContext)
 
-			protected.GET("/ticket-projects/history", handler.listTicketProjectHistory)
-			protected.POST("/ticket-projects/fetch", handler.fetchTicketProject)
-			protected.POST("/ticket-projects/account-context", handler.fetchTicketAccountContext)
+		api.GET("/tasks", handler.listTasks)
+		api.POST("/tasks", handler.createTask)
+		api.PUT("/tasks/:id", handler.updateTask)
+		api.DELETE("/tasks/:id", handler.deleteTask)
+		api.POST("/tasks/:id/dispatch", handler.dispatchTask)
+		api.POST("/tasks/:id/pause", handler.pauseTask)
+		api.GET("/tasks/:id/logs", handler.listTaskLogs)
 
-			protected.GET("/tasks", handler.listTasks)
-			protected.POST("/tasks", handler.createTask)
-			protected.PUT("/tasks/:id", handler.updateTask)
-			protected.DELETE("/tasks/:id", handler.deleteTask)
-			protected.POST("/tasks/:id/dispatch", handler.dispatchTask)
-			protected.POST("/tasks/:id/pause", handler.pauseTask)
-			protected.GET("/tasks/:id/logs", handler.listTaskLogs)
+		api.POST("/bws/info", handler.fetchBWSInfo)
+		api.GET("/bws/my-reservations", handler.fetchBWSMyReservations)
+		api.GET("/bws/tasks", handler.listBWSTasks)
+		api.POST("/bws/tasks", handler.createBWSTask)
+		api.PUT("/bws/tasks/:id", handler.updateBWSTask)
+		api.DELETE("/bws/tasks/:id", handler.deleteBWSTask)
+		api.POST("/bws/tasks/:id/dispatch", handler.dispatchBWSTask)
+		api.POST("/bws/tasks/:id/pause", handler.pauseBWSTask)
+		api.GET("/bws/tasks/:id/logs", handler.listBWSTaskLogs)
+		api.GET("/bws/logs", handler.listBWSLogs)
 
-			protected.POST("/bws/info", handler.fetchBWSInfo)
-			protected.GET("/bws/my-reservations", handler.fetchBWSMyReservations)
-			protected.GET("/bws/tasks", handler.listBWSTasks)
-			protected.POST("/bws/tasks", handler.createBWSTask)
-			protected.PUT("/bws/tasks/:id", handler.updateBWSTask)
-			protected.DELETE("/bws/tasks/:id", handler.deleteBWSTask)
-			protected.POST("/bws/tasks/:id/dispatch", handler.dispatchBWSTask)
-			protected.POST("/bws/tasks/:id/pause", handler.pauseBWSTask)
-			protected.GET("/bws/tasks/:id/logs", handler.listBWSTaskLogs)
-			protected.GET("/bws/logs", handler.listBWSLogs)
+		api.GET("/notifications", handler.listNotifications)
+		api.POST("/notifications", handler.createNotification)
+		api.PUT("/notifications/:id", handler.updateNotification)
+		api.DELETE("/notifications/:id", handler.deleteNotification)
+		api.POST("/notifications/:id/test", handler.testNotification)
+		api.POST("/notifications/:id/enable", handler.enableNotification)
+		api.POST("/notifications/:id/disable", handler.disableNotification)
 
-			protected.GET("/notifications", handler.listNotifications)
-			protected.POST("/notifications", handler.createNotification)
-			protected.PUT("/notifications/:id", handler.updateNotification)
-			protected.DELETE("/notifications/:id", handler.deleteNotification)
-			protected.POST("/notifications/:id/test", handler.testNotification)
-			protected.POST("/notifications/:id/enable", handler.enableNotification)
-			protected.POST("/notifications/:id/disable", handler.disableNotification)
+		api.GET("/proxy-groups", handler.listProxyGroups)
+		api.POST("/proxy-groups", handler.createProxyGroup)
+		api.PUT("/proxy-groups/:id", handler.updateProxyGroup)
+		api.DELETE("/proxy-groups/:id", handler.deleteProxyGroup)
+		api.GET("/proxy-groups/:id/nodes", handler.listProxyNodes)
+		api.POST("/proxy-groups/:id/nodes", handler.createProxyNode)
+		api.PUT("/proxy-nodes/:id", handler.updateProxyNode)
+		api.DELETE("/proxy-nodes/:id", handler.deleteProxyNode)
+		api.POST("/proxy-groups/:id/test", handler.testProxyGroup)
+		api.POST("/proxy-groups/:id/pull", handler.pullProxyGroup)
 
-			protected.GET("/proxy-groups", handler.listProxyGroups)
-			protected.POST("/proxy-groups", handler.createProxyGroup)
-			protected.PUT("/proxy-groups/:id", handler.updateProxyGroup)
-			protected.DELETE("/proxy-groups/:id", handler.deleteProxyGroup)
-			protected.GET("/proxy-groups/:id/nodes", handler.listProxyNodes)
-			protected.POST("/proxy-groups/:id/nodes", handler.createProxyNode)
-			protected.PUT("/proxy-nodes/:id", handler.updateProxyNode)
-			protected.DELETE("/proxy-nodes/:id", handler.deleteProxyNode)
-			protected.POST("/proxy-groups/:id/test", handler.testProxyGroup)
-			protected.POST("/proxy-groups/:id/pull", handler.pullProxyGroup)
-
-			protected.GET("/logs", handler.listLogs)
-		}
+		api.GET("/logs", handler.listLogs)
 	}
 
 	if options.WebFS != nil {
@@ -271,65 +257,6 @@ func (h *Handler) health(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, status)
-}
-
-func (h *Handler) panelLogin(c *gin.Context) {
-	expiresAt := time.Now().Add(365 * 24 * time.Hour)
-	token := "local-no-auth"
-	if h.panel != nil {
-		if issued, exp, ok, err := h.panel.Login(h.panelPasswordOrEmpty()); err == nil && ok && issued != "" {
-			token = issued
-			expiresAt = exp
-		}
-	}
-	if h.logger != nil {
-		h.logger.Infof("面板登录成功，客户端 %s，token 有效期至 %s。", clientIP(c), expiresAt.Format(time.RFC3339))
-	}
-	c.JSON(http.StatusOK, model.PanelAuthResponse{
-		Token:     token,
-		ExpiresAt: expiresAt.Format(time.RFC3339),
-	})
-}
-
-func (h *Handler) panelPasswordOrEmpty() string {
-	return ""
-}
-
-func (h *Handler) panelSession(c *gin.Context) {
-	expiresAt := time.Now().Add(365 * 24 * time.Hour)
-	if value, ok := c.Get("panelAuthExpiresAt"); ok {
-		if parsed, ok := value.(time.Time); ok {
-			expiresAt = parsed
-		}
-	}
-	c.JSON(http.StatusOK, model.PanelAuthResponse{
-		ExpiresAt: expiresAt.Format(time.RFC3339),
-	})
-}
-
-func (h *Handler) panelLogout(c *gin.Context) {
-	if h.panel != nil {
-		_ = h.panel.Revoke(panelTokenFromRequest(c))
-	}
-	if h.logger != nil {
-		h.logger.Infof("面板退出登录成功，客户端 %s。", clientIP(c))
-	}
-	c.Status(http.StatusNoContent)
-}
-
-func (h *Handler) requirePanelAuth() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Set("panelAuthExpiresAt", time.Now().Add(365*24*time.Hour))
-		c.Next()
-	}
-}
-
-func panelTokenFromRequest(c *gin.Context) string {
-	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
-	if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-		return strings.TrimSpace(authHeader[len("bearer "):])
-	}
-	return strings.TrimSpace(c.Query("token"))
 }
 
 func clientIP(c *gin.Context) string {
@@ -1124,7 +1051,7 @@ func (h *Handler) listTasks(c *gin.Context) {
 }
 
 func (h *Handler) createTask(c *gin.Context) {
-	var input model.TaskInput
+	input := model.TaskInput{SuperMode: true}
 	if !bindJSON(c, &input) || !requireName(c, input.Name, "任务名称不能为空") || !validateTaskInput(c, input) {
 		return
 	}
