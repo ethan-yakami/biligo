@@ -77,7 +77,9 @@ const (
 	restockBlockedTicketMaxCooldown     = 400 * time.Millisecond
 	openingHighDensityWindow            = 25 * time.Second       // 开售前 25 秒持续高密度压制窗口（配合 SuperMode 3 域名轮换）
 	openingPhaseADuration               = 8 * time.Second        // 0~8 秒核心破冰期（最高有效密度）
-	openingPhaseAPrepareTimeout         = 400 * time.Millisecond // 前 8 秒 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
+	openingPhaseAPrepareTimeout         = 400 * time.Millisecond  // 前 8 秒直连 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
+	openingPhaseAProxyPrepareTimeout    = 1100 * time.Millisecond // 前 8 秒代理 prepare 总超时（避免 450~650ms 正常代理回包被误杀）
+	openingPhaseAProxyPrepareHedgeDelay = 420 * time.Millisecond  // 代理 prepare 超过 420ms 未回包时并发对冲补发下一个已预热 SuperMode 域名
 	openingPhaseACreateTimeout          = 1800 * time.Millisecond // 前 8 秒 createV2 单枪超时，兼顾建单事务耗时与防卡死
 	preparedTokenMaxReuseAge            = 2500 * time.Millisecond // 同一域名遇 429 复用 prepare token 的最大存活时间
 	preparedTokenMaxReuseBatches        = 1                      // 同一 prepare token 最多打 1 轮，避免拿着脏 ptoken 跨轮连撞
@@ -108,7 +110,6 @@ const (
 )
 
 var pullKuaidailiDPS = proxynet.PullKuaidailiDPS
-var pullQingguo = proxynet.PullQingguo
 var noProxyCreate412RetryWait = 3 * time.Second
 var superModeBaseURLs = []string{
 	"https://show.bilibili.com",
@@ -1173,15 +1174,16 @@ orderLoop:
 			if !cfg.saleStart.IsZero() {
 				prepareTriggerDelayMs = nowWithOffset(cfg.timeOffset).Sub(cfg.saleStart).Milliseconds()
 			}
-			prepareCtx := ctx
-			var cancelPrepare context.CancelFunc
-			if inPhaseA {
-				prepareCtx, cancelPrepare = context.WithTimeout(ctx, openingPhaseAPrepareTimeout)
-			}
 			var err error
-			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
-			if cancelPrepare != nil {
-				cancelPrepare()
+			if inPhaseA {
+				var winningBaseURL string
+				prepared, winningBaseURL, err = m.prepareOrderInPhaseA(ctx, client, latestTask, cookie, proxyRuntime, superRuntime, cfg.timeOffset)
+				if err == nil && winningBaseURL != "" && winningBaseURL != currentBaseURL {
+					currentBaseURL = winningBaseURL
+					client = m.orderTicketClientWithOffset(proxyRuntime, superRuntime, cfg.timeOffset)
+				}
+			} else {
+				prepared, err = client.PrepareOrder(ctx, latestTask, cookie)
 			}
 			prepareElapsed = time.Since(roundStart)
 			if err != nil {
@@ -1742,15 +1744,16 @@ prepareLoop:
 		if reusingPrepared {
 			prepared = activePrepared
 		} else {
-			prepareCtx := orderCtx
-			var cancelPrepare context.CancelFunc
-			if inPhaseA {
-				prepareCtx, cancelPrepare = context.WithTimeout(orderCtx, openingPhaseAPrepareTimeout)
-			}
 			var err error
-			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
-			if cancelPrepare != nil {
-				cancelPrepare()
+			if inPhaseA {
+				var winningBaseURL string
+				prepared, winningBaseURL, err = m.prepareOrderInPhaseA(orderCtx, client, latestTask, cookie, proxyRuntime, superRuntime, cfg.timeOffset)
+				if err == nil && winningBaseURL != "" && winningBaseURL != currentBaseURL {
+					currentBaseURL = winningBaseURL
+					client = m.orderTicketClientWithOffset(proxyRuntime, superRuntime, cfg.timeOffset)
+				}
+			} else {
+				prepared, err = client.PrepareOrder(orderCtx, latestTask, cookie)
 			}
 			if err != nil {
 				clearActivePrepared()
@@ -2362,6 +2365,131 @@ func (r *superModeRuntime) switchNextHTTPS() (bool, string, string) {
 	return false, "", ""
 }
 
+func (r *superModeRuntime) peekNextHTTPS() (string, bool) {
+	if r == nil || len(r.baseURLs) < 2 {
+		return "", false
+	}
+	now := time.Now()
+	total := len(r.baseURLs)
+	for step := 1; step < total; step++ {
+		candidate := (r.index + step) % total
+		if strings.HasPrefix(strings.ToLower(r.baseURLs[candidate]), "https://") && !r.isInCooldown(r.baseURLs[candidate], now) {
+			return r.baseURLs[candidate], true
+		}
+	}
+	return "", false
+}
+
+func (r *superModeRuntime) setBaseURL(target string) bool {
+	if r == nil || target == "" {
+		return false
+	}
+	for i, baseURL := range r.baseURLs {
+		if strings.EqualFold(baseURL, target) {
+			r.index = i
+			return true
+		}
+	}
+	return false
+}
+
+// prepareOrderInPhaseA keeps the exact 400ms zero-overhead fast path for direct
+// connections, while giving proxied tasks a 1100ms budget plus a 420ms hedged
+// secondary request on the next pre-warmed SuperMode HTTPS domain so healthy
+// proxied replies (450~650ms) are never killed prematurely and stalled requests
+// are overtaken without waiting the full 1100ms.
+func (m *Manager) prepareOrderInPhaseA(ctx context.Context, client *biliticket.Client, task model.Task, cookie string, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, timeOffset time.Duration) (biliticket.OrderPrepareResult, string, error) {
+	currentBaseURL := ""
+	if superRuntime != nil {
+		currentBaseURL = superRuntime.currentBaseURL()
+	}
+	if proxyRuntime == nil {
+		prepareCtx, cancel := context.WithTimeout(ctx, openingPhaseAPrepareTimeout)
+		defer cancel()
+		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
+		return prepared, currentBaseURL, err
+	}
+
+	prepareCtx, cancel := context.WithTimeout(ctx, openingPhaseAProxyPrepareTimeout)
+	defer cancel()
+
+	hedgeBaseURL, canHedge := "", false
+	if superRuntime != nil {
+		hedgeBaseURL, canHedge = superRuntime.peekNextHTTPS()
+	}
+	if !canHedge {
+		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
+		return prepared, currentBaseURL, err
+	}
+
+	type prepOutcome struct {
+		prepared biliticket.OrderPrepareResult
+		baseURL  string
+		err      error
+		hedged   bool
+	}
+	results := make(chan prepOutcome, 2)
+	go func() {
+		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
+		results <- prepOutcome{prepared: prepared, baseURL: currentBaseURL, err: err}
+	}()
+
+	hedgeTimer := time.NewTimer(openingPhaseAProxyPrepareHedgeDelay)
+	defer hedgeTimer.Stop()
+
+	launchHedge := func() {
+		hedgeClient := m.ticketClient(proxyRuntime).WithShowBaseURL(hedgeBaseURL).WithTimeOffset(timeOffset)
+		go func() {
+			prepared, err := hedgeClient.PrepareOrder(prepareCtx, task, cookie)
+			results <- prepOutcome{prepared: prepared, baseURL: hedgeBaseURL, err: err, hedged: true}
+		}()
+	}
+
+	var firstErr error
+	hedgeLaunched := false
+	pending := 1
+
+	for pending > 0 {
+		if !hedgeLaunched {
+			select {
+			case out := <-results:
+				pending--
+				if out.err == nil {
+					cancel()
+					return out.prepared, out.baseURL, nil
+				}
+				firstErr = out.err
+				// Primary failed before hedge delay: immediately launch hedge if context still alive
+				if prepareCtx.Err() == nil && !isCreateRisk(biliticket.OrderCreateResult{}, out.err) {
+					hedgeLaunched = true
+					pending++
+					launchHedge()
+				}
+			case <-hedgeTimer.C:
+				if prepareCtx.Err() == nil {
+					hedgeLaunched = true
+					pending++
+					launchHedge()
+				}
+			}
+		} else {
+			out := <-results
+			pending--
+			if out.err == nil {
+				cancel()
+				if out.hedged && superRuntime != nil {
+					superRuntime.setBaseURL(out.baseURL)
+				}
+				return out.prepared, out.baseURL, nil
+			}
+			if firstErr == nil {
+				firstErr = out.err
+			}
+		}
+	}
+	return biliticket.OrderPrepareResult{}, currentBaseURL, firstErr
+}
+
 func (m *Manager) newTaskProxyRuntime(ctx context.Context, taskID int64, task model.Task) (*taskProxyRuntime, error) {
 	if task.ProxyGroupID <= 0 {
 		return nil, nil
@@ -2425,8 +2553,8 @@ func (p *taskProxyRuntime) pullAndActivate(ctx context.Context) error {
 	if p.group.Type != model.ProxyGroupTypeAPI {
 		return p.ensureReady(ctx)
 	}
-	if !model.IsSupportedProxyAPIProvider(p.group.APIProvider) {
-		return errors.New("API 代理组仅支持快代理私密代理或青果网络")
+	if p.group.APIProvider != model.ProxyProviderKuaidailiDPS {
+		return errors.New("API 代理组仅支持快代理私密代理")
 	}
 	p.triedAt = time.Now()
 	nodes, err := p.pullAPIProxyNodes(ctx)
@@ -2464,18 +2592,8 @@ func (p *taskProxyRuntime) pullAPIProxyNodes(ctx context.Context) ([]model.Proxy
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			pullTimeout := 15 * time.Second
-			if p.group.APIProvider == model.ProxyProviderQingguo {
-				pullTimeout = 25 * time.Second
-			}
-			pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
-			var pulledNodes []model.ProxyNodeInput
-			var err error
-			if p.group.APIProvider == model.ProxyProviderQingguo {
-				pulledNodes, err = pullQingguo(pullCtx, p.group)
-			} else {
-				pulledNodes, err = pullKuaidailiDPS(pullCtx, p.group)
-			}
+			pullCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			pulledNodes, err := pullKuaidailiDPS(pullCtx, p.group)
 			cancel()
 			if err != nil {
 				lastErr = err
@@ -3205,7 +3323,11 @@ func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, t
 			if strings.EqualFold(baseURL, currentBase) || !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
 				continue
 			}
-			_ = client.WarmupBaseURL(ctx, baseURL, 1)
+			warmCount := 1
+			if proxyRuntime != nil {
+				warmCount = 2
+			}
+			_ = client.WarmupBaseURL(ctx, baseURL, warmCount)
 		}
 	}
 }

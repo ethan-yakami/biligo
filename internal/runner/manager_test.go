@@ -3455,3 +3455,19 @@ func TestIsCreateSoftBlockedCodes(t *testing.T) {
 		t.Fatal("code 100009 (sold out) must not be classified as soft-blocked")
 	}
 }
+
+func TestSuperModePeekNextHTTPSAndSetBaseURL(t *testing.T) {
+	rt := newSuperModeRuntime(model.Task{SuperMode: true})
+	first := rt.currentBaseURL()
+	next, ok := rt.peekNextHTTPS()
+	if !ok || next == "" || next == first {
+		t.Fatalf("peekNextHTTPS = (%q, %v), want alternate HTTPS domain != %q", next, ok, first)
+	}
+	// peekNextHTTPS must NOT mutate current index
+	if rt.currentBaseURL() != first {
+		t.Fatalf("peekNextHTTPS mutated currentBaseURL to %q, want %q", rt.currentBaseURL(), first)
+	}
+	if !rt.setBaseURL(next) || rt.currentBaseURL() != next {
+		t.Fatalf("setBaseURL(%q) did not activate target, got %q", next, rt.currentBaseURL())
+	}
+}

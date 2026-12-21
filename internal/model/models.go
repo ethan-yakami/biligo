@@ -16,7 +16,6 @@ const (
 	ProxyGroupTypeAPI    = "api"
 
 	ProxyProviderKuaidailiDPS = "kuaidaili_dps"
-	ProxyProviderQingguo      = "qingguo"
 
 	ProxyProtocolHTTP   = "http"
 	ProxyProtocolHTTPS  = "https"
@@ -585,16 +584,9 @@ func NormalizeProxyProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case ProxyProviderKuaidailiDPS:
 		return ProxyProviderKuaidailiDPS
-	case ProxyProviderQingguo:
-		return ProxyProviderQingguo
 	default:
 		return ""
 	}
-}
-
-func IsSupportedProxyAPIProvider(provider string) bool {
-	normalized := NormalizeProxyProvider(provider)
-	return normalized == ProxyProviderKuaidailiDPS || normalized == ProxyProviderQingguo
 }
 
 func ParseProxyAPIPullTimes(value string) (int, bool) {

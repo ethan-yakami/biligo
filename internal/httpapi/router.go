@@ -55,7 +55,6 @@ type Runtime struct {
 const maxAccountImportJSONBytes = 2 * 1024 * 1024
 
 var pullKuaidailiDPS = proxynet.PullKuaidailiDPS
-var pullQingguo = proxynet.PullQingguo
 var testProxyNode = proxynet.TestNode
 
 type RouterOption func(*RouterOptions)
@@ -953,21 +952,12 @@ func (h *Handler) pullProxyGroup(c *gin.Context) {
 		respondError(c, err)
 		return
 	}
-	if group.Type != model.ProxyGroupTypeAPI || !model.IsSupportedProxyAPIProvider(group.APIProvider) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "仅快代理或青果网络 API 代理组支持拉取"})
+	if group.Type != model.ProxyGroupTypeAPI || group.APIProvider != model.ProxyProviderKuaidailiDPS {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "仅快代理 API 代理组支持拉取"})
 		return
 	}
-	pullTimeout := 15 * time.Second
-	if group.APIProvider == model.ProxyProviderQingguo {
-		pullTimeout = 25 * time.Second
-	}
-	pullCtx, cancel := context.WithTimeout(c.Request.Context(), pullTimeout)
-	var nodes []model.ProxyNodeInput
-	if group.APIProvider == model.ProxyProviderQingguo {
-		nodes, err = pullQingguo(pullCtx, group)
-	} else {
-		nodes, err = pullKuaidailiDPS(pullCtx, group)
-	}
+	pullCtx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	nodes, err := pullKuaidailiDPS(pullCtx, group)
 	cancel()
 	if err != nil {
 		_, _ = h.store.SetProxyGroupPullResult(c.Request.Context(), id, "error", err.Error())
@@ -1481,17 +1471,11 @@ func validateProxyGroupInput(c *gin.Context, input model.ProxyGroupInput) bool {
 	}
 	groupType := model.NormalizeProxyGroupType(input.Type)
 	if groupType == model.ProxyGroupTypeAPI {
-		provider := model.NormalizeProxyProvider(input.APIProvider)
-		if !model.IsSupportedProxyAPIProvider(provider) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "API 代理组目前仅支持快代理私密代理或青果网络"})
+		if model.NormalizeProxyProvider(input.APIProvider) != model.ProxyProviderKuaidailiDPS {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "API 代理组目前仅支持快代理私密代理"})
 			return false
 		}
-		if provider == model.ProxyProviderQingguo {
-			if strings.TrimSpace(input.APIConfig["authKey"]) == "" {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "青果网络 AuthKey 不能为空"})
-				return false
-			}
-		} else if strings.TrimSpace(input.APIConfig["secretId"]) == "" || strings.TrimSpace(input.APIConfig["secretKey"]) == "" {
+		if strings.TrimSpace(input.APIConfig["secretId"]) == "" || strings.TrimSpace(input.APIConfig["secretKey"]) == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "快代理 SecretId 和 SecretKey 不能为空"})
 			return false
 		}

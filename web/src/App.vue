@@ -139,20 +139,15 @@ const notificationForm = reactive<NotificationInput>({
 const proxyGroupForm = reactive<ProxyGroupInput>({
   name: '',
   type: 'static',
-  apiProvider: 'qingguo',
+  apiProvider: 'kuaidaili_dps',
   apiConfig: {
-    authKey: '',
-    authPwd: '',
-    isp: '电信,移动',
-    fastFilter: 'true',
     secretId: '',
     secretKey: '',
     signType: 'hmacsha1',
     num: '5',
     pullTimes: '1',
-    pullBeforeMinutes: '3',
+    pullBeforeMinutes: '5',
     proxyProtocol: 'http',
-    area: '310000,320100,320500,330100',
   },
 })
 
@@ -358,8 +353,6 @@ const canSaveProxyGroup = computed(
   () =>
     proxyGroupForm.name.trim() !== '' &&
     (proxyGroupForm.type !== 'api' ||
-      (proxyGroupForm.apiProvider === 'qingguo' &&
-        (proxyGroupForm.apiConfig.authKey ?? '').trim() !== '') ||
       (proxyGroupForm.apiProvider === 'kuaidaili_dps' &&
         (proxyGroupForm.apiConfig.secretId ?? '').trim() !== '' &&
         (proxyGroupForm.apiConfig.secretKey ?? '').trim() !== '')),
@@ -890,20 +883,15 @@ function resetProxyGroupForm() {
   Object.assign(proxyGroupForm, {
     name: '',
     type: 'static',
-    apiProvider: 'qingguo',
+    apiProvider: 'kuaidaili_dps',
     apiConfig: {
-      authKey: '',
-      authPwd: '',
-      isp: '电信,移动',
-      fastFilter: 'true',
       secretId: '',
       secretKey: '',
       signType: 'hmacsha1',
       num: '5',
       pullTimes: '1',
-      pullBeforeMinutes: '3',
+      pullBeforeMinutes: '5',
       proxyProtocol: 'http',
-      area: '310000,320100,320500,330100',
     },
   })
 }
@@ -942,19 +930,15 @@ function editProxyGroup(group: ProxyGroup) {
   Object.assign(proxyGroupForm, {
     name: group.name,
     type: group.type || 'static',
-    apiProvider: group.apiProvider || 'qingguo',
+    apiProvider: group.apiProvider || 'kuaidaili_dps',
     apiConfig: {
-      authKey: group.apiConfig?.authKey ?? '',
-      authPwd: group.apiConfig?.authPwd ?? '',
-      isp: group.apiConfig?.isp ?? '电信,移动',
-      fastFilter: group.apiConfig?.fastFilter ?? 'true',
       secretId: group.apiConfig?.secretId ?? '',
       secretKey: group.apiConfig?.secretKey ?? '',
       secretToken: group.apiConfig?.secretToken ?? '',
       signType: group.apiConfig?.signType ?? 'hmacsha1',
       num: group.apiConfig?.num ?? '5',
       pullTimes: group.apiConfig?.pullTimes ?? '1',
-      pullBeforeMinutes: group.apiConfig?.pullBeforeMinutes ?? (group.apiProvider === 'qingguo' ? '3' : '5'),
+      pullBeforeMinutes: group.apiConfig?.pullBeforeMinutes ?? '5',
       proxyProtocol: group.apiConfig?.proxyProtocol ?? 'http',
       area: group.apiConfig?.area ?? '',
     },
@@ -2965,99 +2949,55 @@ onUnmounted(() => {
             <template v-if="proxyGroupForm.type === 'api'">
               <el-form-item required label="接口类型">
                 <el-select v-model="proxyGroupForm.apiProvider">
-                  <el-option value="qingguo" label="青果网络（短效/弹性提取）" />
                   <el-option value="kuaidaili_dps" label="快代理私密代理" />
                 </el-select>
               </el-form-item>
-              <template v-if="proxyGroupForm.apiProvider === 'qingguo'">
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item required label="AuthKey">
-                      <el-input v-model="proxyGroupForm.apiConfig.authKey" placeholder="青果 AuthKey，例如 863AF336" clearable />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="AuthPwd">
-                      <el-input v-model="proxyGroupForm.apiConfig.authPwd" type="password" show-password placeholder="青果 AuthPwd（账密鉴权必填）" />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="运营商优先">
-                      <el-input v-model="proxyGroupForm.apiConfig.isp" placeholder="可选，推荐：电信,移动" clearable />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="自动测速筛慢节点">
-                      <el-select v-model="proxyGroupForm.apiConfig.fastFilter">
-                        <el-option value="true" label="开启（Keep-Alive 测速剔除 412/慢节点）" />
-                        <el-option value="false" label="关闭（直接导入）" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="提前提取（分钟）">
-                      <el-input v-model="proxyGroupForm.apiConfig.pullBeforeMinutes" placeholder="3（10分钟短效推荐 3）" clearable />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="提取数量">
-                      <el-input v-model="proxyGroupForm.apiConfig.num" placeholder="5" clearable />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-              </template>
-              <template v-else>
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item required label="SecretId">
-                      <el-input v-model="proxyGroupForm.apiConfig.secretId" placeholder="快代理 SecretId" clearable />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item required label="SecretKey">
-                      <el-input v-model="proxyGroupForm.apiConfig.secretKey" type="password" show-password placeholder="快代理 SecretKey" />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="鉴权方式">
-                      <el-select v-model="proxyGroupForm.apiConfig.signType">
-                        <el-option value="hmacsha1" label="HMAC-SHA1" />
-                        <el-option value="token" label="Token" />
-                        <el-option value="simple" label="SecretKey" />
-                      </el-select>
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="提前提取（分钟）">
-                      <el-input v-model="proxyGroupForm.apiConfig.pullBeforeMinutes" placeholder="5" clearable />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-                <el-row :gutter="12">
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="提取数量">
-                      <el-input v-model="proxyGroupForm.apiConfig.num" placeholder="5" clearable />
-                    </el-form-item>
-                  </el-col>
-                  <el-col :xs="24" :sm="12">
-                    <el-form-item label="提取次数">
-                      <el-input v-model="proxyGroupForm.apiConfig.pullTimes" placeholder="1" clearable />
-                    </el-form-item>
-                  </el-col>
-                </el-row>
-              </template>
+              <el-row :gutter="12">
+                <el-col :xs="24" :sm="12">
+                  <el-form-item required label="SecretId">
+                    <el-input v-model="proxyGroupForm.apiConfig.secretId" placeholder="快代理 SecretId" clearable />
+                  </el-form-item>
+                </el-col>
+                <el-col :xs="24" :sm="12">
+                  <el-form-item required label="SecretKey">
+                    <el-input v-model="proxyGroupForm.apiConfig.secretKey" type="password" show-password placeholder="快代理 SecretKey" />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-row :gutter="12">
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="鉴权方式">
+                    <el-select v-model="proxyGroupForm.apiConfig.signType">
+                      <el-option value="hmacsha1" label="HMAC-SHA1" />
+                      <el-option value="token" label="Token" />
+                      <el-option value="simple" label="SecretKey" />
+                    </el-select>
+                  </el-form-item>
+                </el-col>
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="提前提取（分钟）">
+                    <el-input v-model="proxyGroupForm.apiConfig.pullBeforeMinutes" placeholder="5" clearable />
+                  </el-form-item>
+                </el-col>
+              </el-row>
+              <el-row :gutter="12">
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="提取数量">
+                    <el-input v-model="proxyGroupForm.apiConfig.num" placeholder="5" clearable />
+                  </el-form-item>
+                </el-col>
+                <el-col :xs="24" :sm="12">
+                  <el-form-item label="提取次数">
+                    <el-input v-model="proxyGroupForm.apiConfig.pullTimes" placeholder="1" clearable />
+                  </el-form-item>
+                </el-col>
+              </el-row>
               <el-alert
                 type="info"
                 show-icon
                 :closable="false"
                 class="form-tip-alert"
-                :title="proxyGroupForm.apiProvider === 'qingguo' ? '青果 10 分钟短效推荐提前 3 分钟拉取；地区不足时会自动全国补齐。' : '提取次数只影响任务执行时的代理准备；手动拉取仍只提取 1 次。'"
+                title="提取次数只影响任务执行时的代理准备；手动拉取仍只提取 1 次。"
               />
               <el-row :gutter="12">
                 <el-col :xs="24" :sm="12">
@@ -3071,7 +3011,7 @@ onUnmounted(() => {
                 </el-col>
                 <el-col :xs="24" :sm="12">
                   <el-form-item label="地区参数">
-                    <el-input v-model="proxyGroupForm.apiConfig.area" :placeholder="proxyGroupForm.apiProvider === 'qingguo' ? '如：310000,320100,320500,330100' : '可选，例如：北京,上海'" clearable />
+                    <el-input v-model="proxyGroupForm.apiConfig.area" placeholder="可选，例如：北京,上海" clearable />
                   </el-form-item>
                 </el-col>
               </el-row>

@@ -40,7 +40,6 @@ const (
 )
 
 var pullKuaidailiDPS = proxynet.PullKuaidailiDPS
-var pullQingguo = proxynet.PullQingguo
 
 func NewManager(store *store.Store, client *bws.Client, hub *events.Hub) *Manager {
 	return NewManagerWithTimeSync(store, client, hub, timesync.NewClient(nil))
@@ -546,8 +545,8 @@ func (p *bwsProxyRuntime) pullAndActivate(ctx context.Context) error {
 	if p.group.Type != model.ProxyGroupTypeAPI {
 		return p.ensureReady(ctx)
 	}
-	if !model.IsSupportedProxyAPIProvider(p.group.APIProvider) {
-		return errors.New("API 代理组仅支持快代理私密代理或青果网络")
+	if p.group.APIProvider != model.ProxyProviderKuaidailiDPS {
+		return errors.New("API 代理组仅支持快代理私密代理")
 	}
 	p.triedAt = time.Now()
 	nodes, err := p.pullAPIProxyNodes(ctx)
@@ -591,18 +590,8 @@ func (p *bwsProxyRuntime) pullAPIProxyNodes(ctx context.Context) ([]model.ProxyN
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			pullTimeout := 15 * time.Second
-			if p.group.APIProvider == model.ProxyProviderQingguo {
-				pullTimeout = 25 * time.Second
-			}
-			pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
-			var pulledNodes []model.ProxyNodeInput
-			var err error
-			if p.group.APIProvider == model.ProxyProviderQingguo {
-				pulledNodes, err = pullQingguo(pullCtx, p.group)
-			} else {
-				pulledNodes, err = pullKuaidailiDPS(pullCtx, p.group)
-			}
+			pullCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			pulledNodes, err := pullKuaidailiDPS(pullCtx, p.group)
 			cancel()
 			if err != nil {
 				lastErr = err

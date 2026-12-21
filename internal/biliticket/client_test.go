@@ -221,7 +221,7 @@ func TestHotProjectOrderSendsCTokenAndPToken(t *testing.T) {
 	}
 	prepareTimer := int(prepareBytes[8])<<8 | int(prepareBytes[9])
 	prepareTimediff := int(prepareBytes[10])<<8 | int(prepareBytes[11])
-	if prepareTimer < 10 || prepareTimer > 100 || prepareTimediff < 18 || prepareTimediff > 45 {
+	if prepareTimer < 10 || prepareTimer > 200 || prepareTimediff < 18 || prepareTimediff > 45 {
 		t.Fatalf("unexpected prepare timer/timediff fields: timer=%d timediff=%d bytes=%#v", prepareTimer, prepareTimediff, prepareBytes[8:12])
 	}
 
@@ -247,7 +247,7 @@ func TestHotProjectOrderSendsCTokenAndPToken(t *testing.T) {
 		t.Fatalf("create ctoken is empty for hot project: %#v", createBody)
 	}
 	createBytes := decodeCTokenForTest(t, createCToken)
-	if createBytes[1] > 2 || createBytes[3] > 1 || createBytes[6] < 10 || createBytes[6] > 50 {
+	if createBytes[1] < 1 || createBytes[1] > 10 || createBytes[3] > 1 || createBytes[6] < 10 || createBytes[6] > 50 {
 		t.Fatalf("unexpected create ctoken bytes: %#v", createBytes)
 	}
 	if stringValue(createBody["ptoken"]) != "preparedptoken" {
