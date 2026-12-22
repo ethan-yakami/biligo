@@ -9,7 +9,7 @@ func TestParseBatchNodes(t *testing.T) {
 	raw := `
 # comment line
 127.0.0.1:9000 | 本地1号
-139.224.174.25:18080 | 节点-2
+203.0.113.10:18080 | 节点-2
 http://192.168.1.20:8080
 127.0.0.1:9000 | duplicate ignored
 `
@@ -20,7 +20,7 @@ http://192.168.1.20:8080
 	if nodes[0].URL != "http://127.0.0.1:9000" || nodes[0].Label != "本地1号" {
 		t.Fatalf("unexpected node 0: %#v", nodes[0])
 	}
-	if nodes[1].URL != "http://139.224.174.25:18080" || nodes[1].Label != "节点-2" {
+	if nodes[1].URL != "http://203.0.113.10:18080" || nodes[1].Label != "节点-2" {
 		t.Fatalf("unexpected node 1: %#v", nodes[1])
 	}
 	if nodes[2].URL != "http://192.168.1.20:8080" || nodes[2].Label != "192.168.1.20:8080" {
