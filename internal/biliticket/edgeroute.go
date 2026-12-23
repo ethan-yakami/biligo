@@ -3,7 +3,9 @@ package biliticket
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -406,7 +408,7 @@ func isUsablePublicEdgeIP(ip net.IP) bool {
 		return false
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		// Filter RFC 2544 benchmark / Clash & Surge TUN Fake-IP block 198.18.0.0/15
+		// Filter RFC 2544 benchmark / Clash & Mihomo TUN Fake-IP block 198.18.0.0/15
 		if ip4[0] == 198 && (ip4[1]&0xfe) == 18 {
 			return false
 		}
@@ -414,6 +416,11 @@ func isUsablePublicEdgeIP(ip net.IP) bool {
 		if ip4[0] == 100 && (ip4[1]&0xc0) == 64 {
 			return false
 		}
+		return true
+	}
+	// Filter RFC 5180 IPv6 benchmark / Mihomo TUN Fake-IP block 2001:2::/48
+	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x02 && ip[4] == 0x00 && ip[5] == 0x00 {
+		return false
 	}
 	return true
 }
@@ -470,10 +477,69 @@ func defaultResolveOfficialHostIPs(ctx context.Context, host string) []string {
 			}
 		}()
 	}
+
+	// Query AliDNS DoH over HTTPS so Clash/Mihomo TUN UDP-53 Fake-IP hijacking
+	// cannot pollute the edge IP pool; returns real domestic CDN IPv4s whether TUN is ON or OFF.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for _, ip := range resolveAliDNSDoH(ctx, host) {
+			addIP(ip)
+		}
+	}()
+
 	wg.Wait()
 
 	sort.Strings(out)
 	return out
+}
+
+func resolveAliDNSDoH(ctx context.Context, host string) []net.IP {
+	dohCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	endpoint := "https://223.5.5.5/resolve?name=" + url.QueryEscape(host) + "&type=A"
+	req, err := http.NewRequestWithContext(dohCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         (&net.Dialer{Timeout: 600 * time.Millisecond}).DialContext,
+			TLSHandshakeTimeout: 600 * time.Millisecond,
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if err != nil {
+		return nil
+	}
+	var payload struct {
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil
+	}
+	ips := make([]net.IP, 0, len(payload.Answer))
+	for _, ans := range payload.Answer {
+		if ans.Type != 1 {
+			continue
+		}
+		if ip := net.ParseIP(strings.TrimSpace(ans.Data)); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
 }
 
 func defaultProbeOfficialHostIP(ctx context.Context, host, ip string) (edgeCandidate, error) {

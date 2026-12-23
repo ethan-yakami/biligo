@@ -63,23 +63,24 @@ const (
 	defaultProxyAPIPullBefore           = 5 * time.Minute
 	proxyAPIPullMaxAttempts             = 3
 	createOrderAttemptsPerPrepare       = 4
-	restockCheckTimeout                 = 3 * time.Second
-	restockKeepAliveInterval            = 45 * time.Second
+	restockCheckTimeout                 = 1600 * time.Millisecond
+	restockKeepAliveInterval            = 30 * time.Second
 	restockKeepAliveTimeout             = 2 * time.Second
 	restockTimeSyncInterval             = 30 * time.Minute
 	restockHeartbeatLogInterval         = time.Minute
-	restockCreatePacing                 = 190 * time.Millisecond // 回流克制点射节拍，避免单域名 429 自杀
-	restockCreateMaxInFlight            = 1                      // 回流单线程精准点射，保住首枪满格令牌
-	restock429CooldownWait              = 350 * time.Millisecond // 回流遇 429 无干净域名可切时的令牌回血退避
+	restockCreatePacing                 = 35 * time.Millisecond   // 回流激进错峰点射节拍，压进 65ms 级反应
+	restockCreateMaxInFlight            = 3                       // 回流首波允许 3 枪 HTTP/2 并发在途，提高锁单命中率
+	restockPrepareTimeout               = 1500 * time.Millisecond // 回流 prepare 独立超时（兼容代理与拥堵，避免400ms误杀）
+	restock429CooldownWait              = 65 * time.Millisecond   // 回流遇 429 极速换气退避
+	restockSoftBlockRetryWait           = 65 * time.Millisecond   // 回流遇 900001 极速换 token + 切域名重试，不空等
+	restock412BackoffWait               = 12 * time.Second        // 回流单IP全域名412时的保护性退避，避免持续续期封控
 	restockInventoryMissLimit           = 2
 	restockHotWaveDuration              = 30 * time.Second
-	restockHotWaveMinInterval           = 450 * time.Millisecond
-	restockBlockedTicketMaxCooldown     = 400 * time.Millisecond
+	restockHotWaveMinInterval           = 65 * time.Millisecond
+	restockBlockedTicketMaxCooldown     = 65 * time.Millisecond
 	openingHighDensityWindow            = 25 * time.Second       // 开售前 25 秒持续高密度压制窗口（配合 SuperMode 3 域名轮换）
 	openingPhaseADuration               = 8 * time.Second        // 0~8 秒核心破冰期（最高有效密度）
-	openingPhaseAPrepareTimeout         = 400 * time.Millisecond  // 前 8 秒直连 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
-	openingPhaseAProxyPrepareTimeout    = 1100 * time.Millisecond // 前 8 秒代理 prepare 总超时（避免 450~650ms 正常代理回包被误杀）
-	openingPhaseAProxyPrepareHedgeDelay = 420 * time.Millisecond  // 代理 prepare 超过 420ms 未回包时并发对冲补发下一个已预热 SuperMode 域名
+	openingPhaseAPrepareTimeout         = 400 * time.Millisecond // 前 8 秒 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
 	openingPhaseACreateTimeout          = 1800 * time.Millisecond // 前 8 秒 createV2 单枪超时，兼顾建单事务耗时与防卡死
 	preparedTokenMaxReuseAge            = 2500 * time.Millisecond // 同一域名遇 429 复用 prepare token 的最大存活时间
 	preparedTokenMaxReuseBatches        = 1                      // 同一 prepare token 最多打 1 轮，避免拿着脏 ptoken 跨轮连撞
@@ -106,10 +107,11 @@ const (
 	openingBurstCreate429RetryWait      = 75 * time.Millisecond  // 10s 后遇 429 的单线程短退避
 	openingBurstRoundRetryWait          = 65 * time.Millisecond  // 首发窗口跨轮 re-prepare 的极短间隔
 	concurrentDuplicateGracePeriod      = 350 * time.Millisecond // 并发代理遇 100079 等待已成功兄弟节点的宽限期
-	restockCreateAttemptsAfterDetection = 20
+	restockCreateAttemptsAfterDetection = 12
 )
 
 var pullKuaidailiDPS = proxynet.PullKuaidailiDPS
+var pullQingguo = proxynet.PullQingguo
 var noProxyCreate412RetryWait = 3 * time.Second
 var superModeBaseURLs = []string{
 	"https://show.bilibili.com",
@@ -443,7 +445,14 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 	superRuntime := newSuperModeRuntime(task)
 	timeOffset := time.Duration(task.TimeOffsetMillis) * time.Millisecond
 	lastTimeSync := time.Now()
-	if model.NormalizeTimeSyncStrategy(task.TimeSyncStrategy) != model.TimeSyncStrategyLocal {
+	recentlySynced := false
+	if task.TimeSyncedAt != "" {
+		if syncedAt, parseErr := time.Parse(time.RFC3339, task.TimeSyncedAt); parseErr == nil && time.Since(syncedAt) < 5*time.Minute {
+			lastTimeSync = syncedAt
+			recentlySynced = true
+		}
+	}
+	if model.NormalizeTimeSyncStrategy(task.TimeSyncStrategy) != model.TimeSyncStrategyLocal && !recentlySynced {
 		syncCtx, cancelSync := context.WithTimeout(ctx, 5*time.Second)
 		if result, syncErr := m.performTimeSync(syncCtx); syncErr == nil {
 			timeOffset = time.Duration(result.OffsetMillis) * time.Millisecond
@@ -471,7 +480,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		cancel()
 	}
 
-	if proxyRuntime == nil && m.ticket != nil {
+	if proxyRuntime == nil && m.ticket != nil && !recentlySynced {
 		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
 	}
 	if m.shouldEnrichTaskCookie(cookie) {
@@ -488,6 +497,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 	lastHeartbeatLog := time.Time{}
 	lastHeartbeatMessage := ""
 	blockedRestockUntil := make(map[string]time.Time)
+	lastCrossPortSignalMs := make(map[string]int64)
 	hotWaveUntil := time.Time{}
 	cachedTask := task
 	cachedVersion := m.store.TaskConfigVersion()
@@ -547,15 +557,25 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		checkStartedAt := time.Now()
 		effectiveInterval := applyRestockPollJitter(restockEffectivePollInterval(interval, hotWaveUntil, saleStartTime, nowWithOffset(timeOffset)))
 
-		checkCtx, cancelCheck := context.WithTimeout(ctx, restockCheckTimeout)
-		availableOptions, checkedCount, err := m.restockBus.Check(checkCtx, latestTask, func(c context.Context) ([]model.TicketOption, int, error) {
-			return m.ticket.CheckSelectedTicketsStatusFastAll(c, latestTask, cookie)
-		})
-		cancelCheck()
+		var availableOptions []model.TicketOption
+		var checkedCount int
+		var err error
+		wokeBySignal := false
+		if sigOpt, ok := pollCrossPortRestockSignal(latestTask.SelectedTickets, lastCrossPortSignalMs); ok {
+			availableOptions = []model.TicketOption{sigOpt}
+			checkedCount = len(latestTask.SelectedTickets)
+			wokeBySignal = true
+		} else {
+			checkCtx, cancelCheck := context.WithTimeout(ctx, restockCheckTimeout)
+			availableOptions, checkedCount, err = m.restockBus.Check(checkCtx, latestTask, func(c context.Context) ([]model.TicketOption, int, error) {
+				return m.ticketClient(proxyRuntime).CheckSelectedTicketsStatusFastAll(c, latestTask, cookie)
+			})
+			cancelCheck()
+		}
 		if err != nil {
 			message := formatRetryMessage("票种状态检测失败：" + err.Error())
 			m.setRuntimeWithCheckedAt(taskID, "running", message, "warn", checkedAt)
-			if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
+			if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
 				return
 			}
 			continue
@@ -568,6 +588,11 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			attemptedAny := false
 			for _, option := range availableOptions {
 				key := restockTicketKey(option)
+				if !wokeBySignal {
+					if sigMs := publishCrossPortRestockSignal(option); sigMs > 0 && key != "" {
+						lastCrossPortSignalMs[key] = sigMs
+					}
+				}
 				if key != "" {
 					if until, blocked := blockedRestockUntil[key]; blocked && time.Now().Before(until) {
 						continue
@@ -576,16 +601,20 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 				attemptedAny = true
 				matchedTask := taskWithMatchedTicket(latestTask, option)
 				m.publishTask(matchedTask)
-				go func(ticket model.TicketOption, quantity int, checkedAt string) {
+				detectLogMsg := "检测到票档可购买，开始准备订单。"
+				if wokeBySignal {
+					detectLogMsg = "收到跨端口余票广播信号，跳过缓存等待立即抢单！"
+				}
+				go func(ticket model.TicketOption, quantity int, checkedAt string, logMsg string) {
 					if err := m.store.UpdateTaskMatchedTicketFast(context.Background(), taskID, ticket, quantity, checkedAt); err != nil {
 						m.appendTaskLogAsync(taskID, "warn", "异步保存命中票档失败："+err.Error())
 						return
 					}
-					log, err := m.store.AddTaskLog(context.Background(), taskID, "info", "检测到票档可购买，开始准备订单。")
+					log, err := m.store.AddTaskLog(context.Background(), taskID, "info", logMsg)
 					if err == nil {
 						m.publishLog(log)
 					}
-				}(option, latestTask.Quantity, checkedAt)
+				}(option, latestTask.Quantity, checkedAt, detectLogMsg)
 				attemptResult := m.runRestockOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, matchedTask, timeOffset)
 				if attemptResult == orderAttemptRetryDetection {
 					m.restockBus.Invalidate(latestTask)
@@ -604,7 +633,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			if !attemptedAny && m.store != nil {
 				_ = m.store.TouchTaskCheckedAt(context.Background(), taskID, checkedAt)
 			}
-			if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
+			if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
 				return
 			}
 			continue
@@ -625,7 +654,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			lastHeartbeatLog = time.Now()
 			lastHeartbeatMessage = heartbeatMessage
 		}
-		if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
+		if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
 			return
 		}
 	}
@@ -750,25 +779,18 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 	lastEdgeRefresh := time.Now()
 	prewarmedWave := make(map[time.Duration]bool)
 	doWarmup := func() {
+		client := m.ticketClient(proxyRuntime)
+		if client == nil {
+			return
+		}
 		keepCtx, cancel := context.WithTimeout(ctx, restockKeepAliveTimeout)
-		_ = m.ticket.WarmupShow(keepCtx, 1)
+		_ = client.WarmupShow(keepCtx, 1)
 		if superRuntime != nil {
 			for _, baseURL := range superRuntime.baseURLs {
 				if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
 					continue
 				}
-				_ = m.ticket.WarmupBaseURL(keepCtx, baseURL, 1)
-			}
-		}
-		if proxyRuntime != nil && proxyRuntime.client != nil {
-			_ = proxyRuntime.client.WarmupShow(keepCtx, 1)
-			if superRuntime != nil {
-				for _, baseURL := range superRuntime.baseURLs {
-					if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-						continue
-					}
-					_ = proxyRuntime.client.WarmupBaseURL(keepCtx, baseURL, 1)
-				}
+				_ = client.WarmupBaseURL(keepCtx, baseURL, 1)
 			}
 		}
 		cancel()
@@ -1174,16 +1196,15 @@ orderLoop:
 			if !cfg.saleStart.IsZero() {
 				prepareTriggerDelayMs = nowWithOffset(cfg.timeOffset).Sub(cfg.saleStart).Milliseconds()
 			}
-			var err error
+			prepareCtx := ctx
+			var cancelPrepare context.CancelFunc
 			if inPhaseA {
-				var winningBaseURL string
-				prepared, winningBaseURL, err = m.prepareOrderInPhaseA(ctx, client, latestTask, cookie, proxyRuntime, superRuntime, cfg.timeOffset)
-				if err == nil && winningBaseURL != "" && winningBaseURL != currentBaseURL {
-					currentBaseURL = winningBaseURL
-					client = m.orderTicketClientWithOffset(proxyRuntime, superRuntime, cfg.timeOffset)
-				}
-			} else {
-				prepared, err = client.PrepareOrder(ctx, latestTask, cookie)
+				prepareCtx, cancelPrepare = context.WithTimeout(ctx, openingPhaseAPrepareTimeout)
+			}
+			var err error
+			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
+			if cancelPrepare != nil {
+				cancelPrepare()
 			}
 			prepareElapsed = time.Since(roundStart)
 			if err != nil {
@@ -1744,16 +1765,15 @@ prepareLoop:
 		if reusingPrepared {
 			prepared = activePrepared
 		} else {
-			var err error
+			prepareCtx := orderCtx
+			var cancelPrepare context.CancelFunc
 			if inPhaseA {
-				var winningBaseURL string
-				prepared, winningBaseURL, err = m.prepareOrderInPhaseA(orderCtx, client, latestTask, cookie, proxyRuntime, superRuntime, cfg.timeOffset)
-				if err == nil && winningBaseURL != "" && winningBaseURL != currentBaseURL {
-					currentBaseURL = winningBaseURL
-					client = m.orderTicketClientWithOffset(proxyRuntime, superRuntime, cfg.timeOffset)
-				}
-			} else {
-				prepared, err = client.PrepareOrder(orderCtx, latestTask, cookie)
+				prepareCtx, cancelPrepare = context.WithTimeout(orderCtx, openingPhaseAPrepareTimeout)
+			}
+			var err error
+			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
+			if cancelPrepare != nil {
+				cancelPrepare()
 			}
 			if err != nil {
 				clearActivePrepared()
@@ -1962,6 +1982,12 @@ const (
 )
 
 func (m *Manager) runRestockOrderAttempt(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, initialTask model.Task, timeOffset time.Duration) orderAttemptResult {
+	acquired, release := acquireRestockUIDLease(cookie)
+	if !acquired {
+		m.appendTaskLogAsync(taskID, "info", "同账号其他端口正在发起回流下单，本端口错峰让行避免撞 900001。")
+		return orderAttemptRetryDetection
+	}
+	defer release()
 	return m.runOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, restockCreateAttemptsAfterDetection, initialTask, timeOffset)
 }
 
@@ -2024,12 +2050,39 @@ prepareLoop:
 		if reusingPrepared {
 			prepared = activePrepared
 		} else {
-			prepareCtx, cancelPrepare := context.WithTimeout(ctx, openingPhaseAPrepareTimeout)
+			prepareCtx, cancelPrepare := context.WithTimeout(ctx, restockPrepareTimeout)
 			var err error
 			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
 			cancelPrepare()
 			if err != nil {
 				clearActivePrepared()
+				if biliticket.HTTPStatusCode(err) == 412 {
+					if superRuntime != nil {
+						superRuntime.mark412Cooldown(superMode412CooldownDuration)
+						if switched, reason, from, to := switchSuperModeRuntime(superRuntime, biliticket.OrderCreateResult{}, err); switched {
+							m.setRuntimeWithCheckedAt(taskID, "running", superModeSwitchMessage(reason, from, to), "warn", checkedAt)
+							continue prepareLoop
+						}
+					}
+					if proxyRuntime != nil && len(proxyRuntime.nodes) > 1 {
+						if switchErr := proxyRuntime.switchNext(ctx, "prepare HTTP 412"); switchErr == nil {
+							m.setRuntimeWithCheckedAt(taskID, "running", "订单准备触发 412，已切换下一个代理节点重试。", "warn", checkedAt)
+							continue prepareLoop
+						}
+					}
+					m.setRuntimeWithCheckedAt(taskID, "running", fmt.Sprintf("订单准备失败：HTTP 412（当前IP/全域名均受限，保护性退避 %ds 后返回检测）。", int(restock412BackoffWait.Seconds())), "warn", checkedAt)
+					if !m.wait(ctx, restock412BackoffWait) {
+						return orderAttemptStopped
+					}
+					return orderAttemptRetryDetection
+				}
+				if errors.Is(err, context.DeadlineExceeded) && superRuntime != nil {
+					from := superRuntime.currentLabel()
+					if superRuntime.switchNext() {
+						m.setRuntimeWithCheckedAt(taskID, "running", fmt.Sprintf("回流准备订单超时，已切换备用域名：%s -> %s，重试。", from, superRuntime.currentLabel()), "warn", checkedAt)
+						continue prepareLoop
+					}
+				}
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage("订单准备失败："+err.Error()), "warn", checkedAt)
 				return orderAttemptRetryDetection
 			}
@@ -2044,10 +2097,15 @@ prepareLoop:
 			remainingAttempts = createOrderAttemptsPerPrepare
 		}
 		activePreparedBatches++
+		rateLimitStop := 0
+		if superRuntime != nil {
+			rateLimitStop = superModeRateLimitSwitchThreshold
+		}
 		outcome := m.runStaggeredCreateBatchWithOptions(ctx, client, latestTask, cookie, prepared, remainingAttempts, restockCreatePacing, restockCreateMaxInFlight, deadlineExceeded, staggeredCreateOptions{
-			reusePrepared:       reusingPrepared,
-			stopOnInventoryMiss: true,
-			attemptTimeout:      openingPhaseACreateTimeout,
+			reusePrepared:          reusingPrepared,
+			stopOnInventoryMiss:    true,
+			attemptTimeout:         openingPhaseACreateTimeout,
+			rateLimitStopThreshold: rateLimitStop,
 		})
 		totalCreateAttempts += outcome.attemptsDispatched
 		if outcome.orderID != "" {
@@ -2101,7 +2159,7 @@ prepareLoop:
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage(fmt.Sprintf("已连续尝试 %d 次下单仍未成功", maxCreateAttempts)), "warn", checkedAt)
 				return orderAttemptRetryDetection
 			}
-			if !m.wait(ctx, softBlockRetryWait) {
+			if !m.wait(ctx, restockSoftBlockRetryWait) {
 				return orderAttemptStopped
 			}
 			continue prepareLoop
@@ -2293,8 +2351,13 @@ func (r *superModeRuntime) allHTTPSInCooldown() bool {
 	return hasHTTPS
 }
 
+func isSlowSuperModeFallback(baseURL string) bool {
+	return strings.EqualFold(superModeBaseLabel(baseURL), "www.biligo.com")
+}
+
 // reorderByRTT promotes the lowest-RTT healthy official domain to index 0
 // when the task uses the default SuperMode base preference.
+// Slow fallback domains (e.g. www.biligo.com) are never auto-promoted as primary.
 func (r *superModeRuntime) reorderByRTT(summaries []biliticket.EdgeRouteSummary) (bool, string, int64) {
 	if r == nil || !r.autoPreferred || len(r.baseURLs) < 2 || len(summaries) == 0 {
 		return false, "", 0
@@ -2311,11 +2374,13 @@ func (r *superModeRuntime) reorderByRTT(summaries []biliticket.EdgeRouteSummary)
 	prevURL := r.currentBaseURL()
 	bestIdx := r.index
 	bestRTT := int64(1 << 60)
-	if curRTT, ok := rttByHost[strings.ToLower(superModeBaseLabel(prevURL))]; ok {
-		bestRTT = curRTT
+	if !isSlowSuperModeFallback(prevURL) {
+		if curRTT, ok := rttByHost[strings.ToLower(superModeBaseLabel(prevURL))]; ok {
+			bestRTT = curRTT
+		}
 	}
 	for i, baseURL := range r.baseURLs {
-		if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+		if !strings.HasPrefix(strings.ToLower(baseURL), "https://") || isSlowSuperModeFallback(baseURL) {
 			continue
 		}
 		if rtt, ok := rttByHost[strings.ToLower(superModeBaseLabel(baseURL))]; ok && rtt < bestRTT {
@@ -2336,6 +2401,15 @@ func (r *superModeRuntime) switchNext() bool {
 	}
 	now := time.Now()
 	total := len(r.baseURLs)
+	// Pass 1: prefer fast primary domains (show.bilibili.com <-> www.bilibili.cn).
+	for step := 1; step < total; step++ {
+		candidate := (r.index + step) % total
+		if !isSlowSuperModeFallback(r.baseURLs[candidate]) && !r.isInCooldown(r.baseURLs[candidate], now) {
+			r.index = candidate
+			return true
+		}
+	}
+	// Pass 2: emergency fallback to slow domains only if all fast domains are unavailable/cooled.
 	for step := 1; step < total; step++ {
 		candidate := (r.index + step) % total
 		if !r.isInCooldown(r.baseURLs[candidate], now) {
@@ -2348,6 +2422,8 @@ func (r *superModeRuntime) switchNext() bool {
 
 // switchNextHTTPS rotates only across healthy HTTPS endpoints so cookies are
 // never sent to a plaintext endpoint or bounced back to a 412-cooled domain.
+// Prefers fast primary domains (show.bilibili.com <-> www.bilibili.cn) and keeps
+// www.biligo.com strictly as a last-resort fallback.
 func (r *superModeRuntime) switchNextHTTPS() (bool, string, string) {
 	if r == nil || len(r.baseURLs) < 2 {
 		return false, "", ""
@@ -2355,6 +2431,17 @@ func (r *superModeRuntime) switchNextHTTPS() (bool, string, string) {
 	now := time.Now()
 	from := r.currentLabel()
 	total := len(r.baseURLs)
+	// Pass 1: fast primary HTTPS domains only.
+	for step := 1; step < total; step++ {
+		candidate := (r.index + step) % total
+		if strings.HasPrefix(strings.ToLower(r.baseURLs[candidate]), "https://") &&
+			!isSlowSuperModeFallback(r.baseURLs[candidate]) &&
+			!r.isInCooldown(r.baseURLs[candidate], now) {
+			r.index = candidate
+			return true, from, r.currentLabel()
+		}
+	}
+	// Pass 2: emergency fallback when all fast HTTPS domains are in cooldown.
 	for step := 1; step < total; step++ {
 		candidate := (r.index + step) % total
 		if strings.HasPrefix(strings.ToLower(r.baseURLs[candidate]), "https://") && !r.isInCooldown(r.baseURLs[candidate], now) {
@@ -2363,131 +2450,6 @@ func (r *superModeRuntime) switchNextHTTPS() (bool, string, string) {
 		}
 	}
 	return false, "", ""
-}
-
-func (r *superModeRuntime) peekNextHTTPS() (string, bool) {
-	if r == nil || len(r.baseURLs) < 2 {
-		return "", false
-	}
-	now := time.Now()
-	total := len(r.baseURLs)
-	for step := 1; step < total; step++ {
-		candidate := (r.index + step) % total
-		if strings.HasPrefix(strings.ToLower(r.baseURLs[candidate]), "https://") && !r.isInCooldown(r.baseURLs[candidate], now) {
-			return r.baseURLs[candidate], true
-		}
-	}
-	return "", false
-}
-
-func (r *superModeRuntime) setBaseURL(target string) bool {
-	if r == nil || target == "" {
-		return false
-	}
-	for i, baseURL := range r.baseURLs {
-		if strings.EqualFold(baseURL, target) {
-			r.index = i
-			return true
-		}
-	}
-	return false
-}
-
-// prepareOrderInPhaseA keeps the exact 400ms zero-overhead fast path for direct
-// connections, while giving proxied tasks a 1100ms budget plus a 420ms hedged
-// secondary request on the next pre-warmed SuperMode HTTPS domain so healthy
-// proxied replies (450~650ms) are never killed prematurely and stalled requests
-// are overtaken without waiting the full 1100ms.
-func (m *Manager) prepareOrderInPhaseA(ctx context.Context, client *biliticket.Client, task model.Task, cookie string, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, timeOffset time.Duration) (biliticket.OrderPrepareResult, string, error) {
-	currentBaseURL := ""
-	if superRuntime != nil {
-		currentBaseURL = superRuntime.currentBaseURL()
-	}
-	if proxyRuntime == nil {
-		prepareCtx, cancel := context.WithTimeout(ctx, openingPhaseAPrepareTimeout)
-		defer cancel()
-		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
-		return prepared, currentBaseURL, err
-	}
-
-	prepareCtx, cancel := context.WithTimeout(ctx, openingPhaseAProxyPrepareTimeout)
-	defer cancel()
-
-	hedgeBaseURL, canHedge := "", false
-	if superRuntime != nil {
-		hedgeBaseURL, canHedge = superRuntime.peekNextHTTPS()
-	}
-	if !canHedge {
-		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
-		return prepared, currentBaseURL, err
-	}
-
-	type prepOutcome struct {
-		prepared biliticket.OrderPrepareResult
-		baseURL  string
-		err      error
-		hedged   bool
-	}
-	results := make(chan prepOutcome, 2)
-	go func() {
-		prepared, err := client.PrepareOrder(prepareCtx, task, cookie)
-		results <- prepOutcome{prepared: prepared, baseURL: currentBaseURL, err: err}
-	}()
-
-	hedgeTimer := time.NewTimer(openingPhaseAProxyPrepareHedgeDelay)
-	defer hedgeTimer.Stop()
-
-	launchHedge := func() {
-		hedgeClient := m.ticketClient(proxyRuntime).WithShowBaseURL(hedgeBaseURL).WithTimeOffset(timeOffset)
-		go func() {
-			prepared, err := hedgeClient.PrepareOrder(prepareCtx, task, cookie)
-			results <- prepOutcome{prepared: prepared, baseURL: hedgeBaseURL, err: err, hedged: true}
-		}()
-	}
-
-	var firstErr error
-	hedgeLaunched := false
-	pending := 1
-
-	for pending > 0 {
-		if !hedgeLaunched {
-			select {
-			case out := <-results:
-				pending--
-				if out.err == nil {
-					cancel()
-					return out.prepared, out.baseURL, nil
-				}
-				firstErr = out.err
-				// Primary failed before hedge delay: immediately launch hedge if context still alive
-				if prepareCtx.Err() == nil && !isCreateRisk(biliticket.OrderCreateResult{}, out.err) {
-					hedgeLaunched = true
-					pending++
-					launchHedge()
-				}
-			case <-hedgeTimer.C:
-				if prepareCtx.Err() == nil {
-					hedgeLaunched = true
-					pending++
-					launchHedge()
-				}
-			}
-		} else {
-			out := <-results
-			pending--
-			if out.err == nil {
-				cancel()
-				if out.hedged && superRuntime != nil {
-					superRuntime.setBaseURL(out.baseURL)
-				}
-				return out.prepared, out.baseURL, nil
-			}
-			if firstErr == nil {
-				firstErr = out.err
-			}
-		}
-	}
-	return biliticket.OrderPrepareResult{}, currentBaseURL, firstErr
 }
 
 func (m *Manager) newTaskProxyRuntime(ctx context.Context, taskID int64, task model.Task) (*taskProxyRuntime, error) {
@@ -2553,8 +2515,8 @@ func (p *taskProxyRuntime) pullAndActivate(ctx context.Context) error {
 	if p.group.Type != model.ProxyGroupTypeAPI {
 		return p.ensureReady(ctx)
 	}
-	if p.group.APIProvider != model.ProxyProviderKuaidailiDPS {
-		return errors.New("API 代理组仅支持快代理私密代理")
+	if !model.IsSupportedProxyAPIProvider(p.group.APIProvider) {
+		return errors.New("API 代理组仅支持快代理私密代理或青果网络")
 	}
 	p.triedAt = time.Now()
 	nodes, err := p.pullAPIProxyNodes(ctx)
@@ -2592,8 +2554,18 @@ func (p *taskProxyRuntime) pullAPIProxyNodes(ctx context.Context) ([]model.Proxy
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			pullCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			pulledNodes, err := pullKuaidailiDPS(pullCtx, p.group)
+			pullTimeout := 15 * time.Second
+			if p.group.APIProvider == model.ProxyProviderQingguo {
+				pullTimeout = 25 * time.Second
+			}
+			pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
+			var pulledNodes []model.ProxyNodeInput
+			var err error
+			if p.group.APIProvider == model.ProxyProviderQingguo {
+				pulledNodes, err = pullQingguo(pullCtx, p.group)
+			} else {
+				pulledNodes, err = pullKuaidailiDPS(pullCtx, p.group)
+			}
 			cancel()
 			if err != nil {
 				lastErr = err
@@ -3046,6 +3018,29 @@ func (m *Manager) wait(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
+func (m *Manager) waitOrRestockSignal(ctx context.Context, duration time.Duration, selected []model.TicketOption, lastSeenMs map[string]int64) bool {
+	if duration <= 0 {
+		return ctx.Err() == nil
+	}
+	deadline := time.Now().Add(duration)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ctx.Err() == nil
+		}
+		step := remaining
+		if step > crossPortRestockSignalPollStep {
+			step = crossPortRestockSignalPollStep
+		}
+		if !m.wait(ctx, step) {
+			return false
+		}
+		if _, ok := peekCrossPortRestockSignal(selected, lastSeenMs); ok {
+			return true
+		}
+	}
+}
+
 func (m *Manager) waitUntilSaleStart(ctx context.Context, taskID int64, saleStart time.Time, timeOffset time.Duration, proxyRuntime *taskProxyRuntime, hotProjectCheck func() bool, warmupEnabled bool) bool {
 	_, _, _, ok := m.waitUntilSaleStartPrepared(ctx, taskID, model.Task{TimeSyncStrategy: model.TimeSyncStrategyLocal}, "", saleStart, timeOffset, proxyRuntime, nil, func(_ context.Context, current model.Task) (model.Task, bool) {
 		if hotProjectCheck == nil {
@@ -3323,11 +3318,7 @@ func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, t
 			if strings.EqualFold(baseURL, currentBase) || !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
 				continue
 			}
-			warmCount := 1
-			if proxyRuntime != nil {
-				warmCount = 2
-			}
-			_ = client.WarmupBaseURL(ctx, baseURL, warmCount)
+			_ = client.WarmupBaseURL(ctx, baseURL, 1)
 		}
 	}
 }

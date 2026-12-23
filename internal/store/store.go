@@ -2000,10 +2000,6 @@ func normalizeTaskInput(input model.TaskInput) model.TaskInput {
 	input.SuperModeBase = model.NormalizeSuperModeBase(input.SuperModeBase)
 	input.TaskMode = model.NormalizeTaskMode(input.TaskMode)
 	input.DurationMode = model.NormalizeDurationMode(input.DurationMode)
-	if input.TaskMode == model.TaskModeRestock {
-		input.ProxyGroupID = 0
-		input.ProxyMode = model.ProxyModeRoundRobin
-	}
 	if input.ProxyGroupID <= 0 {
 		input.ProxyMode = model.ProxyModeRoundRobin
 	}

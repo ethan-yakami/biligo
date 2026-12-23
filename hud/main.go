@@ -66,6 +66,7 @@ type BiligoTask struct {
 	Status        string        `json:"status"`
 	LastMessage   string        `json:"lastMessage"`
 	OrderID       string        `json:"orderId"`
+	PaymentURL    string        `json:"paymentUrl"`
 	PayURL        string        `json:"payUrl"`
 	UpdatedAt     string        `json:"updatedAt"`
 }
@@ -180,7 +181,7 @@ func (e *nodeEntry) snapshot() NodeSnapshot {
 			Won:           won,
 			WonAtUnixMs:   wonAtMs,
 			OrderID:       t.OrderID,
-			PayURL:        t.PayURL,
+			PayURL:        firstNonEmpty(t.PaymentURL, t.PayURL),
 			LastMessage:   t.LastMessage,
 			LastLogLevel:  e.logLevel[t.ID],
 			UpdatedAt:     t.UpdatedAt,

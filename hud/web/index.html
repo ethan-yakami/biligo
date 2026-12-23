@@ -476,11 +476,22 @@
     if (st === 'failed' || st === 'error') {
       return { cat: 'off', cls: 'st-err', label: '🔴 异常失败', priority: 2 };
     }
-    if (st === 'running' || st === 'rushing' || st === 'submitting') {
-      return { cat: 'rush', cls: 'st-rush', label: '🔥 抢票中', priority: 3 };
-    }
     if (st === 'restocking' || st === 'monitoring') {
       return { cat: 'restock', cls: 'st-restock', label: '🔄 回流中', priority: 4 };
+    }
+    if (st === 'running' || st === 'rushing' || st === 'submitting') {
+      const mode = (task.taskMode || '').toLowerCase();
+      const msg = task.lastMessage || '';
+      if (msg.includes('412')) {
+        return { cat: 'err', cls: 'st-err', label: '🚫 412封控', priority: 2 };
+      }
+      if (msg.includes('deadline exceeded') || msg.includes('超时')) {
+        return { cat: 'err', cls: 'st-warn', label: '⚠️ 节点超时', priority: 2 };
+      }
+      if (mode === 'restock' || msg.includes('回流') || msg.includes('票种检测') || msg.includes('暂不可购买')) {
+        return { cat: 'restock', cls: 'st-restock', label: '🔄 回流中', priority: 4 };
+      }
+      return { cat: 'rush', cls: 'st-rush', label: '🔥 抢票中', priority: 3 };
     }
     if (st === 'waiting_start' || st === 'dispatched' || st === 'warming') {
       return { cat: 'wait', cls: 'st-wait', label: '⏳ 待开票', priority: 5 };
@@ -594,7 +605,9 @@
       const sseTag = n.sseConnected ? '<span class="tiny-tag sse">SSE</span>' : '';
       const silenceTag = n.inRushSilence ? '<span class="tiny-tag silence">冲刺静默</span>' : '';
       const autoTag = n.auto ? '<span class="tiny-tag">自动</span>' : '';
-      const payBtn = (t && t.payUrl) ? `<a class="btn pay" href="${escapeHTML(t.payUrl)}" target="_blank">去付款</a>` : '';
+      const payBtn = (t && t.payUrl)
+        ? `<a class="btn pay" href="${escapeHTML(t.payUrl)}" target="_blank">去付款</a><button class="btn" data-copy-pay="${escapeHTML(t.payUrl)}" title="复制付款链接">复制</button>`
+        : '';
       const rmBtn = !n.auto ? `<button class="btn danger" data-remove="${escapeHTML(n.id)}" title="从监控列表移除">×</button>` : '';
 
       return `<div class="row-bar ${r.meta.cls}">
@@ -680,6 +693,19 @@
   }, 1000);
 
   $('container').addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('button[data-copy-pay]');
+    if (copyBtn) {
+      const url = copyBtn.dataset.copyPay || '';
+      if (url && navigator.clipboard) {
+        try {
+          await navigator.clipboard.writeText(url);
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = '已复制';
+          setTimeout(() => { copyBtn.textContent = orig; }, 1500);
+        } catch (_) {}
+      }
+      return;
+    }
     const btn = e.target.closest('button[data-remove]');
     if (!btn) return;
     await fetch('/api/nodes/remove', {

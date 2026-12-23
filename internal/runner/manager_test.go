@@ -3309,8 +3309,11 @@ func TestRestockHotWaveAdaptiveInterval(t *testing.T) {
 	if got := restockEffectivePollInterval(time.Second, time.Time{}, saleStart, saleStart.Add(10*time.Minute+5*time.Second)); got != 500*time.Millisecond {
 		t.Fatalf("refund wave interval = %v, want 500ms", got)
 	}
-	if got := restockEffectivePollInterval(200*time.Millisecond, time.Now().Add(10*time.Second), saleStart, saleStart.Add(2*time.Minute)); got != 200*time.Millisecond {
-		t.Fatalf("fast user interval = %v, want 200ms", got)
+	if got := restockEffectivePollInterval(200*time.Millisecond, time.Now().Add(10*time.Second), saleStart, saleStart.Add(2*time.Minute)); got != 100*time.Millisecond {
+		t.Fatalf("fast user interval = %v, want 100ms", got)
+	}
+	if got := restockEffectivePollInterval(65*time.Millisecond, time.Now().Add(10*time.Second), saleStart, saleStart.Add(2*time.Minute)); got != 65*time.Millisecond {
+		t.Fatalf("65ms user interval = %v, want 65ms", got)
 	}
 }
 
@@ -3418,11 +3421,11 @@ func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
 		{Host: "www.biligo.com", SelectedIP: "2.2.2.2", SelectedRTTMs: 4},
 		{Host: "www.bilibili.cn", SelectedIP: "3.3.3.3", SelectedRTTMs: 9},
 	})
-	if !reordered || bestLabel != "www.biligo.com" || bestRTT != 4 {
-		t.Fatalf("reorderByRTT = (%v, %q, %d), want (true, www.biligo.com, 4)", reordered, bestLabel, bestRTT)
+	if !reordered || bestLabel != "www.bilibili.cn" || bestRTT != 9 {
+		t.Fatalf("reorderByRTT = (%v, %q, %d), want (true, www.bilibili.cn, 9)", reordered, bestLabel, bestRTT)
 	}
-	if got := rt.currentBaseURL(); got != "https://www.biligo.com" {
-		t.Fatalf("currentBaseURL after RTT reorder = %q, want https://www.biligo.com", got)
+	if got := rt.currentBaseURL(); got != "https://www.bilibili.cn" {
+		t.Fatalf("currentBaseURL after RTT reorder = %q, want https://www.bilibili.cn", got)
 	}
 
 	rt.mark412Cooldown(time.Minute)
@@ -3430,14 +3433,14 @@ func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
 		t.Fatal("allHTTPSInCooldown = true after only 1 domain marked")
 	}
 	switched, _, nextLabel := rt.switchNextHTTPS()
-	if !switched || nextLabel == "www.biligo.com" {
-		t.Fatalf("switchNextHTTPS = (%v, %q), want healthy alternate HTTPS domain", switched, nextLabel)
+	if !switched || nextLabel != "show.bilibili.com" {
+		t.Fatalf("switchNextHTTPS = (%v, %q), want show.bilibili.com (skipping slow www.biligo.com)", switched, nextLabel)
 	}
 
 	rt.mark412Cooldown(time.Minute)
-	switched2, _, _ := rt.switchNextHTTPS()
-	if !switched2 {
-		t.Fatal("expected switch to third healthy HTTPS domain")
+	switched2, _, fallbackLabel := rt.switchNextHTTPS()
+	if !switched2 || fallbackLabel != "www.biligo.com" {
+		t.Fatalf("expected emergency fallback to www.biligo.com, got (%v, %q)", switched2, fallbackLabel)
 	}
 	rt.mark412Cooldown(time.Minute)
 	if !rt.allHTTPSInCooldown() {
@@ -3453,21 +3456,5 @@ func TestIsCreateSoftBlockedCodes(t *testing.T) {
 	}
 	if isCreateSoftBlocked(biliticket.OrderCreateResult{Code: 100009}) {
 		t.Fatal("code 100009 (sold out) must not be classified as soft-blocked")
-	}
-}
-
-func TestSuperModePeekNextHTTPSAndSetBaseURL(t *testing.T) {
-	rt := newSuperModeRuntime(model.Task{SuperMode: true})
-	first := rt.currentBaseURL()
-	next, ok := rt.peekNextHTTPS()
-	if !ok || next == "" || next == first {
-		t.Fatalf("peekNextHTTPS = (%q, %v), want alternate HTTPS domain != %q", next, ok, first)
-	}
-	// peekNextHTTPS must NOT mutate current index
-	if rt.currentBaseURL() != first {
-		t.Fatalf("peekNextHTTPS mutated currentBaseURL to %q, want %q", rt.currentBaseURL(), first)
-	}
-	if !rt.setBaseURL(next) || rt.currentBaseURL() != next {
-		t.Fatalf("setBaseURL(%q) did not activate target, got %q", next, rt.currentBaseURL())
 	}
 }

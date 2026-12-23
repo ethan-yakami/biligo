@@ -71,6 +71,9 @@ func NewHTTPClient(node model.ProxyNode) (*http.Client, error) {
 		}
 		transport.Proxy = nil
 		transport.DialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+			if cd, ok := dialer.(xproxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, address)
+			}
 			type dialResult struct {
 				conn net.Conn
 				err  error
@@ -78,6 +81,10 @@ func NewHTTPClient(node model.ProxyNode) (*http.Client, error) {
 			ch := make(chan dialResult, 1)
 			go func() {
 				conn, err := dialer.Dial(network, address)
+				if ctx.Err() != nil && conn != nil {
+					_ = conn.Close()
+					return
+				}
 				ch <- dialResult{conn: conn, err: err}
 			}()
 			select {

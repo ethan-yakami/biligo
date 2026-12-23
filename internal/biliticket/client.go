@@ -590,21 +590,20 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 		if c.supportsTicketNativeProjectEndpoint() {
 			payload, err = c.fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
 			if err != nil {
-				// Keep the existing mall endpoint as a compatibility path for
-				// projects where the lightweight ticket endpoint is unavailable.
-				payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
-			}
-			if err != nil {
-				// Fallback to an alternate official HTTPS domain's getV2 endpoint
-				// when primary CDN edge nodes return degraded/empty screenList.
+				// Prefer the fast alternate official HTTPS domain (www.bilibili.cn) before
+				// falling back to the heavier/occasionally broken mall endpoint.
 				altBase := "https://www.bilibili.cn"
 				if strings.EqualFold(strings.TrimRight(c.showBaseURL, "/"), altBase) {
-					altBase = "https://www.biligo.com"
+					altBase = "https://show.bilibili.com"
 				}
 				altPayload, altErr := c.WithShowBaseURL(altBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
 				if altErr == nil {
 					payload, err = altPayload, nil
 				}
+			}
+			if err != nil {
+				// Keep the existing mall endpoint as a final compatibility path.
+				payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
 			}
 		} else {
 			payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
