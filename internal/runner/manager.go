@@ -66,19 +66,19 @@ const (
 	restockCheckTimeout                 = 1600 * time.Millisecond
 	restockKeepAliveInterval            = 12 * time.Second
 	restockKeepAliveTimeout             = 2 * time.Second
-	restockHedgedPrepareDelay           = 25 * time.Millisecond // 回流双域竞速 prepare 延迟阈值（主域 25ms 未回即并发备域）
 	restockTimeSyncInterval             = 30 * time.Minute
 	restockHeartbeatLogInterval         = time.Minute
-	restockCreatePacing                 = 35 * time.Millisecond   // 回流激进错峰点射节拍，压进 65ms 级反应
-	restockCreateMaxInFlight            = 3                       // 回流首波允许 3 枪 HTTP/2 并发在途，提高锁单命中率
+	restockCreatePacing                 = 180 * time.Millisecond  // 回流克制点射节拍，避免瞬时触发 429
+	restockCreateMaxInFlight            = 1                       // 回流单枪有序提交，防止多路并发打爆限流
 	restockPrepareTimeout               = 1500 * time.Millisecond // 回流 prepare 独立超时（兼容代理与拥堵，避免400ms误杀）
-	restock429CooldownWait              = 65 * time.Millisecond   // 回流遇 429 极速换气退避
-	restockSoftBlockRetryWait           = 65 * time.Millisecond   // 回流遇 900001 极速换 token + 切域名重试，不空等
-	restock412BackoffWait               = 12 * time.Second        // 回流单IP全域名412时的保护性退避，避免持续续期封控
+	restock429SwitchWait                = 150 * time.Millisecond  // 回流切域名后的短换气，避免1秒内连撞十几次429
+	restock429CooldownWait              = 350 * time.Millisecond  // 回流全域名触发 429 时的退避恢复等待
+	restockSoftBlockRetryWait           = 350 * time.Millisecond  // 回流触发 900001 后的换气退避
+	restock412BackoffWait               = 12 * time.Second        // 回流单IP全域名412时的保护性退避
 	restockInventoryMissLimit           = 2
 	restockHotWaveDuration              = 30 * time.Second
 	restockHotWaveMinInterval           = 65 * time.Millisecond
-	restockBlockedTicketMaxCooldown     = 65 * time.Millisecond
+	restockBlockedTicketMaxCooldown     = 150 * time.Millisecond
 	openingHighDensityWindow            = 25 * time.Second       // 开售前 25 秒持续高密度压制窗口（配合 SuperMode 3 域名轮换）
 	openingPhaseADuration               = 8 * time.Second        // 0~8 秒核心破冰期（最高有效密度）
 	openingPhaseAPrepareTimeout         = 400 * time.Millisecond // 前 8 秒 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
@@ -108,7 +108,7 @@ const (
 	openingBurstCreate429RetryWait      = 75 * time.Millisecond  // 10s 后遇 429 的单线程短退避
 	openingBurstRoundRetryWait          = 65 * time.Millisecond  // 首发窗口跨轮 re-prepare 的极短间隔
 	concurrentDuplicateGracePeriod      = 350 * time.Millisecond // 并发代理遇 100079 等待已成功兄弟节点的宽限期
-	restockCreateAttemptsAfterDetection = 12
+	restockCreateAttemptsAfterDetection = 6
 )
 
 var pullKuaidailiDPS = proxynet.PullKuaidailiDPS
@@ -1992,107 +1992,6 @@ func (m *Manager) runRestockOrderAttempt(ctx context.Context, taskID int64, cook
 	return m.runOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, restockCreateAttemptsAfterDetection, initialTask, timeOffset)
 }
 
-// prepareRestockOrderHedged runs PrepareOrder on the primary domain and, if no response
-// arrives within restockHedgedPrepareDelay (25ms), races the fast alternate HTTPS domain
-// (show.bilibili.com <-> www.bilibili.cn) so tail jitter on one edge never stalls restock.
-func (m *Manager) prepareRestockOrderHedged(ctx context.Context, task model.Task, cookie string, primaryClient *biliticket.Client, primaryBase string, superRuntime *superModeRuntime) (biliticket.OrderPrepareResult, string, *biliticket.Client, error) {
-	altBase := ""
-	altIndex := -1
-	if superRuntime != nil && strings.HasPrefix(strings.ToLower(primaryBase), "https://") {
-		now := time.Now()
-		for i, cand := range superRuntime.baseURLs {
-			if strings.EqualFold(cand, primaryBase) || !strings.HasPrefix(strings.ToLower(cand), "https://") || isSlowSuperModeFallback(cand) || superRuntime.isInCooldown(cand, now) {
-				continue
-			}
-			altBase = cand
-			altIndex = i
-			break
-		}
-	}
-	if altBase == "" {
-		prepareCtx, cancel := context.WithTimeout(ctx, restockPrepareTimeout)
-		defer cancel()
-		res, err := primaryClient.PrepareOrder(prepareCtx, task, cookie)
-		return res, primaryBase, primaryClient, err
-	}
-
-	type hedgeOutcome struct {
-		res    biliticket.OrderPrepareResult
-		base   string
-		client *biliticket.Client
-		err    error
-		isAlt  bool
-	}
-	raceCtx, cancelRace := context.WithTimeout(ctx, restockPrepareTimeout)
-	defer cancelRace()
-
-	ch := make(chan hedgeOutcome, 2)
-	go func() {
-		res, err := primaryClient.PrepareOrder(raceCtx, task, cookie)
-		ch <- hedgeOutcome{res: res, base: primaryBase, client: primaryClient, err: err, isAlt: false}
-	}()
-
-	launchedAlt := false
-	launchAlt := func() {
-		if launchedAlt {
-			return
-		}
-		launchedAlt = true
-		altClient := primaryClient.WithShowBaseURL(altBase)
-		go func() {
-			res, err := altClient.PrepareOrder(raceCtx, task, cookie)
-			ch <- hedgeOutcome{res: res, base: altBase, client: altClient, err: err, isAlt: true}
-		}()
-	}
-
-	timer := time.NewTimer(restockHedgedPrepareDelay)
-	defer timer.Stop()
-
-	var firstErr error
-	received := 0
-	for {
-		if !launchedAlt {
-			select {
-			case out := <-ch:
-				received++
-				if out.err == nil {
-					cancelRace()
-					return out.res, out.base, out.client, nil
-				}
-				firstErr = out.err
-				launchAlt()
-			case <-timer.C:
-				launchAlt()
-			case <-raceCtx.Done():
-				return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, raceCtx.Err()
-			}
-		} else {
-			select {
-			case out := <-ch:
-				received++
-				if out.err == nil {
-					cancelRace()
-					if out.isAlt && altIndex >= 0 {
-						superRuntime.index = altIndex
-					}
-					return out.res, out.base, out.client, nil
-				}
-				if firstErr == nil {
-					firstErr = out.err
-				}
-				if received >= 2 {
-					return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, firstErr
-				}
-			case <-raceCtx.Done():
-				if firstErr != nil {
-					return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, firstErr
-				}
-				return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, raceCtx.Err()
-			}
-		}
-	}
-}
-
 func (m *Manager) runOrderAttempt(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, maxCreateAttempts int, initialTask model.Task, timeOffset time.Duration) orderAttemptResult {
 	if maxCreateAttempts <= 0 {
 		maxCreateAttempts = createOrderAttemptsPerPrepare
@@ -2152,10 +2051,10 @@ prepareLoop:
 		if reusingPrepared {
 			prepared = activePrepared
 		} else {
+			prepareCtx, cancelPrepare := context.WithTimeout(ctx, restockPrepareTimeout)
 			var err error
-			var winBase string
-			var winClient *biliticket.Client
-			prepared, winBase, winClient, err = m.prepareRestockOrderHedged(ctx, latestTask, cookie, client, currentBaseURL, superRuntime)
+			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
+			cancelPrepare()
 			if err != nil {
 				clearActivePrepared()
 				if biliticket.HTTPStatusCode(err) == 412 {
@@ -2187,12 +2086,6 @@ prepareLoop:
 				}
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage("订单准备失败："+err.Error()), "warn", checkedAt)
 				return orderAttemptRetryDetection
-			}
-			if winClient != nil {
-				client = winClient
-			}
-			if winBase != "" {
-				currentBaseURL = winBase
 			}
 			activePrepared = prepared
 			activePreparedAt = time.Now()
@@ -2283,24 +2176,25 @@ prepareLoop:
 		if outcome.reachedHTTP200 {
 			clear(restockRateLimitedDomains)
 		}
-		restockNeedCooldown := false
+		restockCooldownDuration := time.Duration(0)
 		if outcome.rateLimitedCount > 0 {
 			if superRuntime != nil {
 				restockRateLimitedDomains[currentBaseURL] = struct{}{}
 				if switched, from, to := superRuntime.switchNextHTTPS(); switched {
 					clearActivePrepared()
-					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发 %d 次 429，零等待切换到已预热 HTTPS 域名：%s -> %s。", outcome.rateLimitedCount, from, to))
+					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发 %d 次 429，切换备用域名：%s -> %s。", outcome.rateLimitedCount, from, to))
 					if _, alreadyHit := restockRateLimitedDomains[superRuntime.currentBaseURL()]; alreadyHit {
-						restockNeedCooldown = true
+						restockCooldownDuration = restock429CooldownWait
 						clear(restockRateLimitedDomains)
+					} else {
+						restockCooldownDuration = restock429SwitchWait
 					}
 				} else {
-					restockNeedCooldown = true
+					restockCooldownDuration = restock429CooldownWait
 					clear(restockRateLimitedDomains)
 				}
 			} else {
-				// Fix 0ms 429 death-spiral: ANY 429 without a clean domain switch must breathe.
-				restockNeedCooldown = true
+				restockCooldownDuration = restock429CooldownWait
 			}
 		}
 		if totalCreateAttempts >= maxCreateAttempts {
@@ -2308,8 +2202,8 @@ prepareLoop:
 			return orderAttemptRetryDetection
 		}
 		m.setRuntimeWithCheckedAt(taskID, "running", formatRetryMessage(outcome.lastFailedMessage), "warn", checkedAt)
-		if restockNeedCooldown {
-			if !m.wait(ctx, restock429CooldownWait) {
+		if restockCooldownDuration > 0 {
+			if !m.wait(ctx, restockCooldownDuration) {
 				return orderAttemptStopped
 			}
 		}
