@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fdcs99/biligo/internal/biliauth"
@@ -570,6 +571,8 @@ func (c *Client) CheckSelectedTicketsStatusFast(ctx context.Context, task model.
 // CheckSelectedTicketsStatusFastAll returns all currently purchasable selected
 // ticket options in the user's configured priority order, allowing callers to
 // pivot immediately to the next available tier on 100009 without re-polling.
+var restockCDNRotator atomic.Uint64
+
 func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task model.Task, cookie string) ([]model.TicketOption, int, error) {
 	selected := selectedTicketSet(task.SelectedTickets)
 	if len(selected) == 0 {
@@ -588,15 +591,20 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 	}
 	if payload.ID == 0 {
 		if c.supportsTicketNativeProjectEndpoint() {
-			payload, err = c.fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+			primaryBase := strings.TrimRight(strings.TrimSpace(c.showBaseURL), "/")
+			altBase := "https://www.bilibili.cn"
+			if strings.EqualFold(primaryBase, altBase) {
+				altBase = "https://show.bilibili.com"
+			}
+			// Rotate 1/3 of restock polls to the alternate official CDN cluster (www.bilibili.cn)
+			// to break single-edge CDN cache lag and keep both HTTP/2 connections warm.
+			firstBase, secondBase := primaryBase, altBase
+			if strings.EqualFold(primaryBase, defaultShowBaseURL) && restockCDNRotator.Add(1)%3 == 0 {
+				firstBase, secondBase = altBase, primaryBase
+			}
+			payload, err = c.WithShowBaseURL(firstBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
 			if err != nil {
-				// Prefer the fast alternate official HTTPS domain (www.bilibili.cn) before
-				// falling back to the heavier/occasionally broken mall endpoint.
-				altBase := "https://www.bilibili.cn"
-				if strings.EqualFold(strings.TrimRight(c.showBaseURL, "/"), altBase) {
-					altBase = "https://show.bilibili.com"
-				}
-				altPayload, altErr := c.WithShowBaseURL(altBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+				altPayload, altErr := c.WithShowBaseURL(secondBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
 				if altErr == nil {
 					payload, err = altPayload, nil
 				}

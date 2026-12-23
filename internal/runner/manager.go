@@ -64,8 +64,9 @@ const (
 	proxyAPIPullMaxAttempts             = 3
 	createOrderAttemptsPerPrepare       = 4
 	restockCheckTimeout                 = 1600 * time.Millisecond
-	restockKeepAliveInterval            = 30 * time.Second
+	restockKeepAliveInterval            = 12 * time.Second
 	restockKeepAliveTimeout             = 2 * time.Second
+	restockHedgedPrepareDelay           = 25 * time.Millisecond // 回流双域竞速 prepare 延迟阈值（主域 25ms 未回即并发备域）
 	restockTimeSyncInterval             = 30 * time.Minute
 	restockHeartbeatLogInterval         = time.Minute
 	restockCreatePacing                 = 35 * time.Millisecond   // 回流激进错峰点射节拍，压进 65ms 级反应
@@ -773,7 +774,7 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 	if m.ticket == nil {
 		return
 	}
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	lastKeepAlive := time.Now()
 	lastEdgeRefresh := time.Now()
@@ -787,7 +788,7 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 		_ = client.WarmupShow(keepCtx, 1)
 		if superRuntime != nil {
 			for _, baseURL := range superRuntime.baseURLs {
-				if !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+				if !strings.HasPrefix(strings.ToLower(baseURL), "https://") || isSlowSuperModeFallback(baseURL) {
 					continue
 				}
 				_ = client.WarmupBaseURL(keepCtx, baseURL, 1)
@@ -1991,6 +1992,107 @@ func (m *Manager) runRestockOrderAttempt(ctx context.Context, taskID int64, cook
 	return m.runOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, restockCreateAttemptsAfterDetection, initialTask, timeOffset)
 }
 
+// prepareRestockOrderHedged runs PrepareOrder on the primary domain and, if no response
+// arrives within restockHedgedPrepareDelay (25ms), races the fast alternate HTTPS domain
+// (show.bilibili.com <-> www.bilibili.cn) so tail jitter on one edge never stalls restock.
+func (m *Manager) prepareRestockOrderHedged(ctx context.Context, task model.Task, cookie string, primaryClient *biliticket.Client, primaryBase string, superRuntime *superModeRuntime) (biliticket.OrderPrepareResult, string, *biliticket.Client, error) {
+	altBase := ""
+	altIndex := -1
+	if superRuntime != nil && strings.HasPrefix(strings.ToLower(primaryBase), "https://") {
+		now := time.Now()
+		for i, cand := range superRuntime.baseURLs {
+			if strings.EqualFold(cand, primaryBase) || !strings.HasPrefix(strings.ToLower(cand), "https://") || isSlowSuperModeFallback(cand) || superRuntime.isInCooldown(cand, now) {
+				continue
+			}
+			altBase = cand
+			altIndex = i
+			break
+		}
+	}
+	if altBase == "" {
+		prepareCtx, cancel := context.WithTimeout(ctx, restockPrepareTimeout)
+		defer cancel()
+		res, err := primaryClient.PrepareOrder(prepareCtx, task, cookie)
+		return res, primaryBase, primaryClient, err
+	}
+
+	type hedgeOutcome struct {
+		res    biliticket.OrderPrepareResult
+		base   string
+		client *biliticket.Client
+		err    error
+		isAlt  bool
+	}
+	raceCtx, cancelRace := context.WithTimeout(ctx, restockPrepareTimeout)
+	defer cancelRace()
+
+	ch := make(chan hedgeOutcome, 2)
+	go func() {
+		res, err := primaryClient.PrepareOrder(raceCtx, task, cookie)
+		ch <- hedgeOutcome{res: res, base: primaryBase, client: primaryClient, err: err, isAlt: false}
+	}()
+
+	launchedAlt := false
+	launchAlt := func() {
+		if launchedAlt {
+			return
+		}
+		launchedAlt = true
+		altClient := primaryClient.WithShowBaseURL(altBase)
+		go func() {
+			res, err := altClient.PrepareOrder(raceCtx, task, cookie)
+			ch <- hedgeOutcome{res: res, base: altBase, client: altClient, err: err, isAlt: true}
+		}()
+	}
+
+	timer := time.NewTimer(restockHedgedPrepareDelay)
+	defer timer.Stop()
+
+	var firstErr error
+	received := 0
+	for {
+		if !launchedAlt {
+			select {
+			case out := <-ch:
+				received++
+				if out.err == nil {
+					cancelRace()
+					return out.res, out.base, out.client, nil
+				}
+				firstErr = out.err
+				launchAlt()
+			case <-timer.C:
+				launchAlt()
+			case <-raceCtx.Done():
+				return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, raceCtx.Err()
+			}
+		} else {
+			select {
+			case out := <-ch:
+				received++
+				if out.err == nil {
+					cancelRace()
+					if out.isAlt && altIndex >= 0 {
+						superRuntime.index = altIndex
+					}
+					return out.res, out.base, out.client, nil
+				}
+				if firstErr == nil {
+					firstErr = out.err
+				}
+				if received >= 2 {
+					return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, firstErr
+				}
+			case <-raceCtx.Done():
+				if firstErr != nil {
+					return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, firstErr
+				}
+				return biliticket.OrderPrepareResult{}, primaryBase, primaryClient, raceCtx.Err()
+			}
+		}
+	}
+}
+
 func (m *Manager) runOrderAttempt(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, maxCreateAttempts int, initialTask model.Task, timeOffset time.Duration) orderAttemptResult {
 	if maxCreateAttempts <= 0 {
 		maxCreateAttempts = createOrderAttemptsPerPrepare
@@ -2050,10 +2152,10 @@ prepareLoop:
 		if reusingPrepared {
 			prepared = activePrepared
 		} else {
-			prepareCtx, cancelPrepare := context.WithTimeout(ctx, restockPrepareTimeout)
 			var err error
-			prepared, err = client.PrepareOrder(prepareCtx, latestTask, cookie)
-			cancelPrepare()
+			var winBase string
+			var winClient *biliticket.Client
+			prepared, winBase, winClient, err = m.prepareRestockOrderHedged(ctx, latestTask, cookie, client, currentBaseURL, superRuntime)
 			if err != nil {
 				clearActivePrepared()
 				if biliticket.HTTPStatusCode(err) == 412 {
@@ -2085,6 +2187,12 @@ prepareLoop:
 				}
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage("订单准备失败："+err.Error()), "warn", checkedAt)
 				return orderAttemptRetryDetection
+			}
+			if winClient != nil {
+				client = winClient
+			}
+			if winBase != "" {
+				currentBaseURL = winBase
 			}
 			activePrepared = prepared
 			activePreparedAt = time.Now()
