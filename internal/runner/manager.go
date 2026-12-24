@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -50,6 +52,7 @@ const (
 	saleStartWaitTick                   = time.Millisecond * 50   // 远期等待轮询步长
 	saleStartPreciseWaitThreshold       = 250 * time.Millisecond  // 最后 250ms 切换单次精准定时器
 	saleStartQuietLogThreshold          = 1500 * time.Millisecond // 最后 1.5s 停止写倒计时日志，避免 SQLite 抢占
+	saleStartSafetyBuffer               = 20 * time.Millisecond   // 校准时钟开售放闸安全垫，防止抢跑撞“未开售”
 	saleStartWaitReportInterval         = time.Second
 	hotProjectCheckBefore               = 5 * time.Minute
 	hotProjectCheckAttempts             = 10
@@ -73,41 +76,44 @@ const (
 	restockPrepareTimeout               = 1500 * time.Millisecond // 回流 prepare 独立超时（兼容代理与拥堵，避免400ms误杀）
 	restock429SwitchWait                = 150 * time.Millisecond  // 回流切域名后的短换气，避免1秒内连撞十几次429
 	restock429CooldownWait              = 350 * time.Millisecond  // 回流全域名触发 429 时的退避恢复等待
-	restockSoftBlockRetryWait           = 350 * time.Millisecond  // 回流触发 900001 后的换气退避
+	restockSoftBlockRetryWait           = 600 * time.Millisecond  // 回流触发 900001 后的首档换气退避
 	restock412BackoffWait               = 12 * time.Second        // 回流单IP全域名412时的保护性退避
 	restockInventoryMissLimit           = 2
 	restockHotWaveDuration              = 30 * time.Second
 	restockHotWaveMinInterval           = 65 * time.Millisecond
 	restockBlockedTicketMaxCooldown     = 150 * time.Millisecond
-	openingHighDensityWindow            = 25 * time.Second       // 开售前 25 秒持续高密度压制窗口（配合 SuperMode 3 域名轮换）
-	openingPhaseADuration               = 8 * time.Second        // 0~8 秒核心破冰期（最高有效密度）
-	openingPhaseAPrepareTimeout         = 400 * time.Millisecond // 前 8 秒 prepare 串行短超时熔断（零风险防慢节点卡死 900ms）
+	openingHighDensityWindow            = 25 * time.Second        // 开售前 25 秒持续高密度压制窗口
+	openingPhaseADuration               = 8 * time.Second         // 0~8 秒核心破冰期（最高有效密度）
+	openingPhaseAPrepareTimeout         = 1200 * time.Millisecond // 前 8 秒 prepare 超时熔断（放宽至 1.2s 防止首秒抖动误杀）
 	openingPhaseACreateTimeout          = 1800 * time.Millisecond // 前 8 秒 createV2 单枪超时，兼顾建单事务耗时与防卡死
 	preparedTokenMaxReuseAge            = 2500 * time.Millisecond // 同一域名遇 429 复用 prepare token 的最大存活时间
-	preparedTokenMaxReuseBatches        = 1                      // 同一 prepare token 最多打 1 轮，避免拿着脏 ptoken 跨轮连撞
-	superModeRateLimitSwitchThreshold   = 1                      // SuperMode 开启时单枪遇 429 立即截断死尾并 0 等待切换下一个已预热域名
-	superMode412CooldownDuration        = 90 * time.Second       // 单域名触发 412 后的冷却隔离时间
-	allDomains429CooldownWait           = 320 * time.Millisecond // 全域名均触发 429 时的换气退避，防止累计 429 撞破 412 红线
-	softBlockRetryWait                  = 240 * time.Millisecond // 900001/900002/221 软风控换 token+换域名后的短退避
-	hybridSoldOutEarlyExitMinElapsed    = 12 * time.Second       // 混合模式开售满 12 秒后才允许售罄早退
-	hybridSoldOutEarlyExitStreak        = 3                      // 连续确认 3 次库存不足即提前转入回流
-	hybridNoProxy412EarlyExitStreak     = 2                      // 无代理且无可切健康域名时连续 412 提前熔断保护 IP
-	burstGCGuardMaxDuration             = 28 * time.Second       // 冲刺期禁 GC 兜底恢复时间
-	burstGCMemoryLimitBytes             = 512 << 20              // 禁 GC 期间 512MB 内存硬上限兜底
-	openingBurstCreateAttempts          = 4                      // 第 1 轮首发波：4 枪错峰排枪
-	openingRound1Pacing                 = 75 * time.Millisecond  // 第 1 轮排枪节拍
-	openingRound1MaxInFlight            = 2                      // 第 1 轮 HTTP/2 最大在途并发数
-	openingPhaseAPacing                 = 90 * time.Millisecond  // 0~8s 破冰期排枪节拍（配合 3 域名交错）
-	openingPhaseAMaxInFlight            = 2                      // 0~8s 最大在途并发数
-	openingPhaseARoundWait              = 95 * time.Millisecond  // 0~8s 跨轮 re-prepare 间隔
-	openingPhaseBPacing                 = 160 * time.Millisecond // 8~25s 持续高压期排枪节拍
-	openingPhaseBMaxInFlight            = 2                      // 8~25s 最大在途并发数
-	openingPhaseBRoundWait              = 160 * time.Millisecond // 8~25s 跨轮 re-prepare 间隔
-	openingBurstPrepareRetryWait        = 40 * time.Millisecond  // 前 10 秒 prepare 瞬时拥堵极短重试间隔
-	openingBurstCreateRetryWait         = 40 * time.Millisecond  // 常规非 429 瞬时失败的微间隔
-	openingBurstCreate429RetryWait      = 75 * time.Millisecond  // 10s 后遇 429 的单线程短退避
-	openingBurstRoundRetryWait          = 65 * time.Millisecond  // 首发窗口跨轮 re-prepare 的极短间隔
-	concurrentDuplicateGracePeriod      = 350 * time.Millisecond // 并发代理遇 100079 等待已成功兄弟节点的宽限期
+	preparedTokenMaxReuseBatches        = 1                       // 同一 prepare token 最多打 1 轮，避免拿着脏 ptoken 跨轮连撞
+	superModeRateLimitSwitchThreshold   = 1                       // SuperMode 开启时遇 429 切换已预热域名
+	superMode412CooldownDuration        = 90 * time.Second        // 单域名触发 412 后的冷却隔离时间
+	allDomains429CooldownWait           = 320 * time.Millisecond  // 全域名均触发 429 时的换气退避，防止累计 429 撞破 412 红线
+	softBlockRetryWaitStep1             = 600 * time.Millisecond  // 900001/900002/221 软风控第 1 档退避（给滑动窗口留出解封时间）
+	softBlockRetryWaitStep2             = 1500 * time.Millisecond // 连续第 2 次软风控退避
+	softBlockRetryWaitStep3             = 2800 * time.Millisecond // 连续 3 次及以上软风控退避封顶
+	softBlockCTokenResetStride          = 3                       // 连续 3 次软风控才重置 cToken，避免高频伪造刷新指纹
+	hybridSoldOutEarlyExitMinElapsed    = 12 * time.Second        // 混合模式开售满 12 秒后才允许售罄早退
+	hybridSoldOutEarlyExitStreak        = 3                       // 连续确认 3 次库存不足即提前转入回流
+	hybridNoProxy412EarlyExitStreak     = 2                       // 无代理且无可切健康域名时连续 412 提前熔断保护 IP
+	burstGCGuardMaxDuration             = 28 * time.Second        // 冲刺期禁 GC 兜底恢复时间
+	burstGCMemoryLimitBytes             = 512 << 20               // 禁 GC 期间 512MB 内存硬上限兜底
+	openingBurstCreateAttempts          = 4                       // 第 1 轮首发波：4 枪错峰排枪
+	openingRound1Pacing                 = 120 * time.Millisecond  // 第 1 轮排枪节拍（健康首枪 <120ms 零并发，慢首枪 +120ms 补射）
+	openingRound1MaxInFlight            = 2                       // 第 1 轮 HTTP/2 最大在途并发数
+	openingPhaseAPacing                 = 140 * time.Millisecond  // 0~8s 破冰期排枪节拍
+	openingPhaseAMaxInFlight            = 2                       // 0~8s 最大在途并发数
+	openingPhaseARoundWait              = 120 * time.Millisecond  // 0~8s 跨轮 re-prepare 间隔
+	openingPhaseBPacing                 = 180 * time.Millisecond  // 8~25s 持续高压期排枪节拍
+	openingPhaseBMaxInFlight            = 2                       // 8~25s 最大在途并发数
+	openingPhaseBRoundWait              = 180 * time.Millisecond  // 8~25s 跨轮 re-prepare 间隔
+	openingBurstPrepareRetryWait        = 60 * time.Millisecond   // 前 10 秒 prepare 瞬时拥堵极短重试间隔
+	openingBurstCreateRetryWait         = 50 * time.Millisecond   // 常规非 429 瞬时失败的微间隔
+	openingBurstCreate429RetryWait      = 90 * time.Millisecond   // 10s 后遇 429 的单线程短退避
+	openingBurstRoundRetryWait          = 80 * time.Millisecond   // 首发窗口跨轮 re-prepare 的极短间隔
+	concurrentDuplicateGracePeriod      = 350 * time.Millisecond  // 并发代理遇 100079 等待已成功兄弟节点的宽限期
 	restockCreateAttemptsAfterDetection = 6
 )
 
@@ -117,7 +123,6 @@ var noProxyCreate412RetryWait = 3 * time.Second
 var superModeBaseURLs = []string{
 	"https://show.bilibili.com",
 	"https://www.bilibili.cn",
-	"https://www.biligo.com",
 }
 var superModeBaseKeys = []string{
 	model.SuperModeBaseShow,
@@ -323,8 +328,9 @@ func (m *Manager) runRush(ctx context.Context, taskID int64, cookie string, task
 		endAt = parsedEnd
 	}
 
+	launchAt := saleStartLaunchTarget(task, saleStart, timeOffset)
 	var ok bool
-	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
+	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, launchAt, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
 		return m.refreshHotProjectBeforeSaleStart(checkCtx, taskID, current, cookie)
 	}, !isConcurrentProxyTask(task))
 	if !ok {
@@ -382,8 +388,9 @@ func (m *Manager) runHybrid(ctx context.Context, taskID int64, cookie string, ta
 		return
 	}
 
+	launchAt := saleStartLaunchTarget(task, saleStart, timeOffset)
 	var ok bool
-	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, saleStart, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
+	timeOffset, task, cookie, ok = m.waitUntilSaleStartPrepared(ctx, taskID, task, cookie, launchAt, timeOffset, proxyRuntime, superRuntime, func(checkCtx context.Context, current model.Task) (model.Task, bool) {
 		return m.refreshHotProjectBeforeSaleStart(checkCtx, taskID, current, cookie)
 	}, !isConcurrentProxyTask(task))
 	if !ok {
@@ -1122,6 +1129,7 @@ func (m *Manager) runOrderFlowWithDeadline(ctx context.Context, taskID int64, co
 	rateLimitedDomains := make(map[string]struct{})
 	consecutiveSoldOut := 0
 	consecutiveNoProxy412 := 0
+	consecutiveSoftBlocks := 0
 	var releaseGCGuard func()
 	if cfg.openingBurstEnabled {
 		releaseGCGuard = enterBurstGCGuard()
@@ -1213,10 +1221,19 @@ orderLoop:
 				if m.switchProxyOnRequestError(ctx, taskID, proxyRuntime, err) {
 					continue
 				}
+				if biliticket.HTTPStatusCode(err) == 412 && superRuntime != nil {
+					superRuntime.mark412Cooldown(superMode412CooldownDuration)
+					if switched, from, to := superRuntime.switchNextHTTPS(); switched {
+						m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单触发 HTTP 412，隔离原域名并切换备用域名：%s -> %s。", from, to))
+						continue
+					}
+				}
 				if inHighDensity && !isCreateRisk(biliticket.OrderCreateResult{}, err) {
-					if inPhaseA && superRuntime != nil {
+					// SuperMode V2: only switch away from show.bilibili.com on genuine edge/transport failures
+					// (429 / 1.2s timeout / network reset), NEVER on business errors like "未开售".
+					if inPhaseA && superRuntime != nil && isPrepareDomainFailoverError(err) {
 						if switched, from, to := superRuntime.switchNextHTTPS(); switched {
-							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("前 8 秒准备订单异常/超时，0 等待切换已预热 HTTPS 域名：%s -> %s。", from, to))
+							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单遇边缘故障（%s），切换已预热备用域名：%s -> %s。", err.Error(), from, to))
 							continue
 						}
 					}
@@ -1314,13 +1331,16 @@ orderLoop:
 				createRetryInterval = createErrorRetryInterval(outcome.riskResult, outcome.riskErr, proxyRuntime, interval)
 			} else if outcome.softBlocked {
 				clearActivePrepared()
-				client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
-				if superRuntime != nil {
-					if switched, from, to := superRuntime.switchNextHTTPS(); switched {
-						m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("检测到软风控阻塞（%d），作废旧 token 并切换已预热 HTTPS 域名：%s -> %s。", outcome.softBlockResult.Code, from, to))
-					}
+				consecutiveSoftBlocks++
+				burstHalted = true
+				if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+					client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 				}
-				if !m.wait(ctx, minDuration(interval, softBlockRetryWait)) {
+				// SuperMode V2: 900001/900002/221 is backend UID/IP rate-limit — NEVER pivot to cross-site domains.
+				// Drop to single-flight and back off progressively so the sliding window clears.
+				waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
+				m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("检测到软风控阻塞（%d，连续第 %d 次），保持当前域名并降为单枪退避 %dms 后重试。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
+				if !m.wait(ctx, waitDur) {
 					return false
 				}
 				continue orderLoop
@@ -1336,6 +1356,7 @@ orderLoop:
 					createFailedMessage = "创建订单失败：未知错误"
 				}
 				if outcome.inventoryMisses > 0 || outcome.lastResult.Code == 100009 || outcome.lastResult.Code == 219 {
+					consecutiveSoftBlocks = 0
 					consecutiveSoldOut++
 					if cfg.allowEarlyExitToRestock && time.Since(flowStartedAt) >= hybridSoldOutEarlyExitMinElapsed && consecutiveSoldOut >= hybridSoldOutEarlyExitStreak {
 						m.appendTaskLogAsync(taskID, "info", "首发池连续确认库存不足，提前结束盲冲转入回流捡漏。")
@@ -1343,6 +1364,7 @@ orderLoop:
 						return false
 					}
 				} else if outcome.reachedHTTP200 {
+					consecutiveSoftBlocks = 0
 					consecutiveSoldOut = 0
 					clear(rateLimitedDomains)
 				}
@@ -1446,13 +1468,18 @@ orderLoop:
 						break
 					}
 					if isCreateSoftBlocked(result) {
-						client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
-						if superRuntime != nil {
-							_, _, _ = superRuntime.switchNextHTTPS()
+						consecutiveSoftBlocks++
+						burstHalted = true
+						if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+							client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 						}
-						createFailedMessage = "创建订单失败：" + createErr.Error()
-						createRetryInterval = minDuration(interval, softBlockRetryWait)
+						waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
+						createFailedMessage = fmt.Sprintf("创建订单失败：%s（连续第 %d 次软风控，保持当前域名退避 %dms）", createErr.Error(), consecutiveSoftBlocks, waitDur.Milliseconds())
+						createRetryInterval = waitDur
 						break
+					}
+					if biliticket.HTTPStatusCode(createErr) == 0 {
+						consecutiveSoftBlocks = 0
 					}
 					if result.Code == 100009 || result.Code == 219 {
 						consecutiveSoldOut++
@@ -1690,6 +1717,7 @@ func (m *Manager) runConcurrentProxyWorker(parentCtx context.Context, orderCtx c
 	flowStartedAt := time.Now()
 	roundCount := 0
 	burstHalted := false
+	consecutiveSoftBlocks := 0
 	var (
 		activePrepared        biliticket.OrderPrepareResult
 		activePreparedAt      time.Time
@@ -1781,7 +1809,10 @@ prepareLoop:
 				if orderCtx.Err() != nil || orderAlreadyClaimed() {
 					return
 				}
-				if inPhaseA && superRuntime != nil {
+				if biliticket.HTTPStatusCode(err) == 412 && superRuntime != nil {
+					superRuntime.mark412Cooldown(superMode412CooldownDuration)
+					_, _, _ = superRuntime.switchNextHTTPS()
+				} else if inPhaseA && superRuntime != nil && isPrepareDomainFailoverError(err) {
 					_, _, _ = superRuntime.switchNextHTTPS()
 				}
 				retryWait := interval
@@ -1845,12 +1876,27 @@ prepareLoop:
 				burstHalted = true
 				createErr = outcome.riskErr
 				createFailedMessage = prefix + "创建订单失败：" + outcome.riskErr.Error()
+			} else if outcome.softBlocked {
+				clearActivePrepared()
+				consecutiveSoftBlocks++
+				burstHalted = true
+				if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+					client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
+				}
+				waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
+				if !m.retryConcurrentRunError(orderCtx, formatRetryMessage(fmt.Sprintf("%s检测到软风控阻塞（%d，连续第 %d 次，退避 %dms）", prefix, outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds())), checkedAt, waitDur, terminalReached, setWorkerRuntime) {
+					return
+				}
+				continue prepareLoop
 			} else if outcome.hardRiskOrAuth {
 				clearActivePrepared()
 				burstHalted = true
 				createErr = outcome.lastErr
 				createFailedMessage = prefix + outcome.lastFailedMessage
 			} else {
+				if outcome.reachedHTTP200 {
+					consecutiveSoftBlocks = 0
+				}
 				createErr = outcome.lastErr
 				if outcome.lastFailedMessage != "" {
 					createFailedMessage = prefix + outcome.lastFailedMessage
@@ -1898,6 +1944,21 @@ prepareLoop:
 							return
 						}
 						continue prepareLoop
+					}
+					if isCreateSoftBlocked(result) {
+						consecutiveSoftBlocks++
+						burstHalted = true
+						if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+							client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
+						}
+						waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
+						if !m.retryConcurrentRunError(orderCtx, formatRetryMessage(fmt.Sprintf("%s创建订单失败：%s（连续第 %d 次软风控，退避 %dms）", prefix, createErr.Error(), consecutiveSoftBlocks, waitDur.Milliseconds())), checkedAt, waitDur, terminalReached, setWorkerRuntime) {
+							return
+						}
+						continue prepareLoop
+					}
+					if biliticket.HTTPStatusCode(createErr) == 0 {
+						consecutiveSoftBlocks = 0
 					}
 					createFailedMessage = prefix + "创建订单失败：" + createErr.Error()
 					continue
@@ -1997,6 +2058,7 @@ func (m *Manager) runOrderAttempt(ctx context.Context, taskID int64, cookie stri
 		maxCreateAttempts = createOrderAttemptsPerPrepare
 	}
 	totalCreateAttempts := 0
+	consecutiveSoftBlocks := 0
 	cachedTask := initialTask
 	restockRateLimitedDomains := make(map[string]struct{})
 	var (
@@ -2150,20 +2212,23 @@ prepareLoop:
 		}
 		if outcome.softBlocked {
 			clearActivePrepared()
-			client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
-			if superRuntime != nil {
-				if switched, from, to := superRuntime.switchNextHTTPS(); switched {
-					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发软风控阻塞（%d），换 token 并切换域名：%s -> %s。", outcome.softBlockResult.Code, from, to))
-				}
+			consecutiveSoftBlocks++
+			if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+				client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 			}
+			waitDur := softBlockBackoffWait(consecutiveSoftBlocks, restockSoftBlockRetryWait)
+			m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发软风控阻塞（%d，连续第 %d 次），保持当前域名退避 %dms。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
 			if totalCreateAttempts >= maxCreateAttempts {
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage(fmt.Sprintf("已连续尝试 %d 次下单仍未成功", maxCreateAttempts)), "warn", checkedAt)
 				return orderAttemptRetryDetection
 			}
-			if !m.wait(ctx, restockSoftBlockRetryWait) {
+			if !m.wait(ctx, waitDur) {
 				return orderAttemptStopped
 			}
 			continue prepareLoop
+		}
+		if outcome.reachedHTTP200 {
+			consecutiveSoftBlocks = 0
 		}
 		if outcome.inventoryMisses >= restockInventoryMissLimit || outcome.lastResult.Code == 100009 || outcome.lastResult.Code == 219 {
 			clearActivePrepared()
@@ -2357,44 +2422,14 @@ func isSlowSuperModeFallback(baseURL string) bool {
 	return strings.EqualFold(superModeBaseLabel(baseURL), "www.biligo.com")
 }
 
-// reorderByRTT promotes the lowest-RTT healthy official domain to index 0
-// when the task uses the default SuperMode base preference.
-// Slow fallback domains (e.g. www.biligo.com) are never auto-promoted as primary.
+// reorderByRTT keeps official show.bilibili.com pinned as the primary opening domain
+// when the task uses the default SuperMode preference, avoiding pre-sale demotion
+// to cross-site alternate domains (www.bilibili.cn / www.biligo.com).
 func (r *superModeRuntime) reorderByRTT(summaries []biliticket.EdgeRouteSummary) (bool, string, int64) {
 	if r == nil || !r.autoPreferred || len(r.baseURLs) < 2 || len(summaries) == 0 {
 		return false, "", 0
 	}
-	rttByHost := make(map[string]int64, len(summaries))
-	for _, s := range summaries {
-		if s.Host != "" && s.SelectedIP != "" && s.SelectedRTTMs > 0 {
-			rttByHost[strings.ToLower(strings.TrimSpace(s.Host))] = s.SelectedRTTMs
-		}
-	}
-	if len(rttByHost) == 0 {
-		return false, "", 0
-	}
-	prevURL := r.currentBaseURL()
-	bestIdx := r.index
-	bestRTT := int64(1 << 60)
-	if !isSlowSuperModeFallback(prevURL) {
-		if curRTT, ok := rttByHost[strings.ToLower(superModeBaseLabel(prevURL))]; ok {
-			bestRTT = curRTT
-		}
-	}
-	for i, baseURL := range r.baseURLs {
-		if !strings.HasPrefix(strings.ToLower(baseURL), "https://") || isSlowSuperModeFallback(baseURL) {
-			continue
-		}
-		if rtt, ok := rttByHost[strings.ToLower(superModeBaseLabel(baseURL))]; ok && rtt < bestRTT {
-			bestRTT = rtt
-			bestIdx = i
-		}
-	}
-	if bestIdx == r.index {
-		return false, "", 0
-	}
-	r.index = bestIdx
-	return true, r.currentLabel(), bestRTT
+	return false, "", 0
 }
 
 func (r *superModeRuntime) switchNext() bool {
@@ -2804,6 +2839,50 @@ func isCreateSoftBlocked(result biliticket.OrderCreateResult) bool {
 	default:
 		return false
 	}
+}
+
+func softBlockBackoffWait(streak int, floor time.Duration) time.Duration {
+	var wait time.Duration
+	switch {
+	case streak <= 1:
+		wait = softBlockRetryWaitStep1
+	case streak == 2:
+		wait = softBlockRetryWaitStep2
+	default:
+		wait = softBlockRetryWaitStep3
+	}
+	if floor > wait {
+		return floor
+	}
+	return wait
+}
+
+func isPrepareDomainFailoverError(err error) bool {
+	if err == nil {
+		return false
+	}
+	status := biliticket.HTTPStatusCode(err)
+	if status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests || status >= 500 {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func saleStartLaunchTarget(task model.Task, saleStart time.Time, timeOffset time.Duration) time.Time {
+	if saleStart.IsZero() {
+		return saleStart
+	}
+	if model.NormalizeTimeSyncStrategy(task.TimeSyncStrategy) == model.TimeSyncStrategyLocal {
+		return saleStart
+	}
+	if saleStart.After(nowWithOffset(timeOffset)) {
+		return saleStart.Add(saleStartSafetyBuffer)
+	}
+	return saleStart
 }
 
 func isHTTP412Error(result biliticket.OrderCreateResult, err error) bool {

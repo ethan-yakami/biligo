@@ -987,6 +987,10 @@ func (c *Client) buildCreateRequest(task model.Task, prepared OrderPrepareResult
 	}
 	orderCreateURL := c.showBaseURL + "/api/ticket/order/createV2"
 	endpoint := fmt.Sprintf("%s?project_id=%d", orderCreateURL, task.ProjectID)
+	payloadOrderCreateURL := orderCreateURL
+	if isAlternateBilibiliShowBase(c.showBaseURL) {
+		payloadOrderCreateURL = defaultShowBaseURL + "/api/ticket/order/createV2"
+	}
 	if task.IsHotProject {
 		cTokenSession := prepared.cTokenSession
 		if cTokenSession.isZero() {
@@ -996,10 +1000,19 @@ func (c *Client) buildCreateRequest(task model.Task, prepared OrderPrepareResult
 	}
 	if task.IsHotProject || prepared.PToken != "" {
 		payload["ptoken"] = prepared.PToken
-		payload["orderCreateUrl"] = orderCreateURL
+		payload["orderCreateUrl"] = payloadOrderCreateURL
 		endpoint += "&ptoken=" + url.QueryEscape(prepared.PToken)
 	}
 	return payload, endpoint, nil
+}
+
+func isAlternateBilibiliShowBase(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "www.bilibili.cn" || host == "www.biligo.com"
 }
 
 func (c *Client) CreateOrder(ctx context.Context, task model.Task, cookie string, prepared OrderPrepareResult) (OrderCreateResult, error) {

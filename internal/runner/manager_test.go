@@ -3416,16 +3416,19 @@ func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
 	if rt == nil {
 		t.Fatal("expected non-nil superModeRuntime")
 	}
-	reordered, bestLabel, bestRTT := rt.reorderByRTT([]biliticket.EdgeRouteSummary{
+	if len(rt.baseURLs) != 2 || rt.baseURLs[0] != "https://show.bilibili.com" || rt.baseURLs[1] != "https://www.bilibili.cn" {
+		t.Fatalf("unexpected superModeBaseURLs = %#v, want [show.bilibili.com, www.bilibili.cn]", rt.baseURLs)
+	}
+	// SuperMode V2: reorderByRTT must NEVER demote official show.bilibili.com to a cross-site alternate host.
+	reordered, _, _ := rt.reorderByRTT([]biliticket.EdgeRouteSummary{
 		{Host: "show.bilibili.com", SelectedIP: "1.1.1.1", SelectedRTTMs: 18},
-		{Host: "www.biligo.com", SelectedIP: "2.2.2.2", SelectedRTTMs: 4},
 		{Host: "www.bilibili.cn", SelectedIP: "3.3.3.3", SelectedRTTMs: 9},
 	})
-	if !reordered || bestLabel != "www.bilibili.cn" || bestRTT != 9 {
-		t.Fatalf("reorderByRTT = (%v, %q, %d), want (true, www.bilibili.cn, 9)", reordered, bestLabel, bestRTT)
+	if reordered {
+		t.Fatal("reorderByRTT should keep show.bilibili.com pinned as primary")
 	}
-	if got := rt.currentBaseURL(); got != "https://www.bilibili.cn" {
-		t.Fatalf("currentBaseURL after RTT reorder = %q, want https://www.bilibili.cn", got)
+	if got := rt.currentBaseURL(); got != "https://show.bilibili.com" {
+		t.Fatalf("currentBaseURL after RTT reorder = %q, want https://show.bilibili.com", got)
 	}
 
 	rt.mark412Cooldown(time.Minute)
@@ -3433,18 +3436,16 @@ func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
 		t.Fatal("allHTTPSInCooldown = true after only 1 domain marked")
 	}
 	switched, _, nextLabel := rt.switchNextHTTPS()
-	if !switched || nextLabel != "show.bilibili.com" {
-		t.Fatalf("switchNextHTTPS = (%v, %q), want show.bilibili.com (skipping slow www.biligo.com)", switched, nextLabel)
+	if !switched || nextLabel != "www.bilibili.cn" {
+		t.Fatalf("switchNextHTTPS = (%v, %q), want www.bilibili.cn", switched, nextLabel)
 	}
 
 	rt.mark412Cooldown(time.Minute)
-	switched2, _, fallbackLabel := rt.switchNextHTTPS()
-	if !switched2 || fallbackLabel != "www.biligo.com" {
-		t.Fatalf("expected emergency fallback to www.biligo.com, got (%v, %q)", switched2, fallbackLabel)
+	if switched2, _, fallbackLabel := rt.switchNextHTTPS(); switched2 {
+		t.Fatalf("expected no healthy domain left after both cooled, got (%v, %q)", switched2, fallbackLabel)
 	}
-	rt.mark412Cooldown(time.Minute)
 	if !rt.allHTTPSInCooldown() {
-		t.Fatal("allHTTPSInCooldown = false after all 3 HTTPS domains marked")
+		t.Fatal("allHTTPSInCooldown = false after both HTTPS domains marked")
 	}
 }
 
@@ -3456,5 +3457,90 @@ func TestIsCreateSoftBlockedCodes(t *testing.T) {
 	}
 	if isCreateSoftBlocked(biliticket.OrderCreateResult{Code: 100009}) {
 		t.Fatal("code 100009 (sold out) must not be classified as soft-blocked")
+	}
+	if got := softBlockBackoffWait(1, 50*time.Millisecond); got != softBlockRetryWaitStep1 {
+		t.Fatalf("streak 1 backoff = %v, want %v", got, softBlockRetryWaitStep1)
+	}
+	if got := softBlockBackoffWait(2, 50*time.Millisecond); got != softBlockRetryWaitStep2 {
+		t.Fatalf("streak 2 backoff = %v, want %v", got, softBlockRetryWaitStep2)
+	}
+	if got := softBlockBackoffWait(3, 50*time.Millisecond); got != softBlockRetryWaitStep3 {
+		t.Fatalf("streak 3 backoff = %v, want %v", got, softBlockRetryWaitStep3)
+	}
+	if got := softBlockBackoffWait(1, time.Second); got != time.Second {
+		t.Fatalf("streak 1 with 1s floor = %v, want 1s", got)
+	}
+}
+
+func TestRunnerSuperModeDoesNotSwitchOnPrepareBusinessErrorOr900001(t *testing.T) {
+	var primaryPrepareCalls atomic.Int32
+	var primaryCreateCalls atomic.Int32
+	var fallbackCalls atomic.Int32
+	var mu sync.Mutex
+	var createTimes []time.Time
+
+	primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ticket/order/prepare":
+			if primaryPrepareCalls.Add(1) == 1 {
+				// Simulate firing slightly before sale gate opens (business error, NOT edge failure).
+				writeRunnerJSON(t, w, map[string]any{"code": 100009, "msg": "票档未开售"})
+				return
+			}
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"token": "prepared-token-primary"}})
+		case "/api/ticket/order/createV2":
+			mu.Lock()
+			createTimes = append(createTimes, time.Now())
+			mu.Unlock()
+			if primaryCreateCalls.Add(1) == 1 {
+				writeRunnerJSON(t, w, map[string]any{"code": 900001, "msg": "请求被阻塞，可稍后重试"})
+				return
+			}
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"orderId": "ORDER-PRIMARY-900001", "pay_money": 68000}})
+		case "/api/ticket/order/getPayParam":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"code_url": "https://pay.example.test/order/ORDER-PRIMARY-900001"}})
+		default:
+			t.Fatalf("unexpected primary path: %s", r.URL.Path)
+		}
+	}))
+	defer primaryServer.Close()
+
+	fallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		t.Errorf("fallback server must NOT be used for prepare business error or 900001: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fallbackServer.Close()
+
+	originalBaseURLs := superModeBaseURLs
+	superModeBaseURLs = []string{primaryServer.URL, fallbackServer.URL}
+	t.Cleanup(func() {
+		superModeBaseURLs = originalBaseURLs
+	})
+
+	taskStore, task := createRunnableTaskWithPollInterval(t, 50)
+	defer taskStore.Close()
+	task = updateTaskSuperMode(t, taskStore, task, true)
+
+	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(primaryServer.Client(), primaryServer.URL), events.NewHub(), fakeTimeSync{})
+	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+
+	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
+	if updated.OrderID != "ORDER-PRIMARY-900001" {
+		t.Fatalf("OrderID = %q, want ORDER-PRIMARY-900001", updated.OrderID)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback calls = %d, want 0", fallbackCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createTimes) < 2 {
+		t.Fatalf("create calls = %d, want >= 2", len(createTimes))
+	}
+	if gap := createTimes[1].Sub(createTimes[0]); gap < 500*time.Millisecond {
+		t.Fatalf("900001 retry gap = %v, want >= 500ms backoff", gap)
 	}
 }

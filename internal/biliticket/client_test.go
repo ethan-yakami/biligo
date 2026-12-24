@@ -221,7 +221,7 @@ func TestHotProjectOrderSendsCTokenAndPToken(t *testing.T) {
 	}
 	prepareTimer := int(prepareBytes[8])<<8 | int(prepareBytes[9])
 	prepareTimediff := int(prepareBytes[10])<<8 | int(prepareBytes[11])
-	if prepareTimer < 10 || prepareTimer > 200 || prepareTimediff < 18 || prepareTimediff > 45 {
+	if prepareTimer < 28 || prepareTimer > 150 || prepareTimediff < 18 || prepareTimediff > 45 {
 		t.Fatalf("unexpected prepare timer/timediff fields: timer=%d timediff=%d bytes=%#v", prepareTimer, prepareTimediff, prepareBytes[8:12])
 	}
 
@@ -247,7 +247,7 @@ func TestHotProjectOrderSendsCTokenAndPToken(t *testing.T) {
 		t.Fatalf("create ctoken is empty for hot project: %#v", createBody)
 	}
 	createBytes := decodeCTokenForTest(t, createCToken)
-	if createBytes[1] < 1 || createBytes[1] > 10 || createBytes[3] > 1 || createBytes[6] < 10 || createBytes[6] > 50 {
+	if createBytes[1] < 1 || createBytes[1] > 5 || createBytes[3] > 1 || createBytes[6] < 10 || createBytes[6] > 50 {
 		t.Fatalf("unexpected create ctoken bytes: %#v", createBytes)
 	}
 	if stringValue(createBody["ptoken"]) != "preparedptoken" {
@@ -1075,5 +1075,31 @@ func TestComputeSecFetchSiteMatchesOfficialDomains(t *testing.T) {
 		if got := computeSecFetchSite(u, tc.origin, tc.referer); got != tc.want {
 			t.Fatalf("computeSecFetchSite(%s, origin=%q) = %q, want %q", tc.target, tc.origin, got, tc.want)
 		}
+	}
+}
+
+func TestBuildCreateRequestKeepsOfficialOrderCreateURLOnAlternateShowBase(t *testing.T) {
+	client := NewClient(nil).WithShowBaseURL("https://www.bilibili.cn")
+	task := model.Task{
+		ProjectID:    1008877,
+		ScreenID:     2001,
+		SKUID:        3001,
+		Quantity:     1,
+		OrderType:    1,
+		PayMoney:     10800,
+		IsHotProject: true,
+	}
+	payload, endpoint, err := client.buildCreateRequest(task, OrderPrepareResult{
+		Token:  "tok",
+		PToken: "ptok",
+	})
+	if err != nil {
+		t.Fatalf("buildCreateRequest: %v", err)
+	}
+	if !strings.HasPrefix(endpoint, "https://www.bilibili.cn/api/ticket/order/createV2") {
+		t.Fatalf("endpoint = %q, want www.bilibili.cn failover endpoint", endpoint)
+	}
+	if got := stringValue(payload["orderCreateUrl"]); got != "https://show.bilibili.com/api/ticket/order/createV2" {
+		t.Fatalf("payload orderCreateUrl = %q, want official show.bilibili.com URL", got)
 	}
 }
