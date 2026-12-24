@@ -122,17 +122,75 @@ type OrderCreateResult struct {
 }
 
 type HTTPStatusError struct {
-	StatusCode int
+	StatusCode  int
+	RetryAfter  time.Duration
+	GaiaVoucher string
 }
 
 func (e HTTPStatusError) Error() string {
-	return fmt.Sprintf("Bilibili 接口返回状态码 %d", e.StatusCode)
+	base := fmt.Sprintf("Bilibili 接口返回状态码 %d", e.StatusCode)
+	details := make([]string, 0, 2)
+	if strings.TrimSpace(e.GaiaVoucher) != "" {
+		details = append(details, "触发 Gaia 人机验证凭据")
+	}
+	if e.RetryAfter > 0 {
+		details = append(details, fmt.Sprintf("服务端 Retry-After=%s", e.RetryAfter.Round(100*time.Millisecond)))
+	}
+	if len(details) == 0 {
+		return base
+	}
+	return base + "（" + strings.Join(details, "，") + "）"
 }
 
 func HTTPStatusCode(err error) int {
 	var statusErr HTTPStatusError
 	if errors.As(err, &statusErr) {
 		return statusErr.StatusCode
+	}
+	return 0
+}
+
+func HTTPRetryAfter(err error) time.Duration {
+	var statusErr HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.RetryAfter
+	}
+	return 0
+}
+
+func HTTPGaiaVoucher(err error) string {
+	var statusErr HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.GaiaVoucher
+	}
+	return ""
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	const maxRetryAfter = 30 * time.Second
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	if ts, err := http.ParseTime(raw); err == nil {
+		d := ts.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
 	}
 	return 0
 }
@@ -1464,7 +1522,11 @@ func (c *Client) doJSON(ctx context.Context, method string, endpoint string, bod
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return HTTPStatusError{StatusCode: resp.StatusCode}
+		return HTTPStatusError{
+			StatusCode:  resp.StatusCode,
+			RetryAfter:  parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()),
+			GaiaVoucher: strings.TrimSpace(resp.Header.Get("x-bili-gaia-vvoucher")),
+		}
 	}
 
 	decoder := json.NewDecoder(resp.Body)
@@ -1927,6 +1989,8 @@ func createV2StatusHint(response map[string]any, code int64, apiMessage string) 
 		return "请求被阻塞，可稍后重试。"
 	case 100009:
 		return "库存不足，当前票档暂无库存。"
+	case 100041, 80110765:
+		return "票档暂未开放购买（开售时刻边界），极速补枪重试。"
 	case 100044:
 		return "检测到验证码风控，请手动完成平台验证码后再继续。"
 	case 100034:

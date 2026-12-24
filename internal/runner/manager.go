@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,7 +53,12 @@ const (
 	saleStartWaitTick                   = time.Millisecond * 50   // 远期等待轮询步长
 	saleStartPreciseWaitThreshold       = 250 * time.Millisecond  // 最后 250ms 切换单次精准定时器
 	saleStartQuietLogThreshold          = 1500 * time.Millisecond // 最后 1.5s 停止写倒计时日志，避免 SQLite 抢占
-	saleStartSafetyBuffer               = 20 * time.Millisecond   // 校准时钟开售放闸安全垫，防止抢跑撞“未开售”
+	saleStartSafetyBufferMin            = 15 * time.Millisecond   // 校准时钟开售放闸随机安全垫下限（防抢跑 + 多端错峰）
+	saleStartSafetyBufferMax            = 35 * time.Millisecond   // 校准时钟开售放闸随机安全垫上限
+	openingNotOpenRetryWait             = 50 * time.Millisecond   // 开售时刻边界未放闸（100041/80110765）极速补枪间隔
+	orderPacingJitterFloor              = 50 * time.Millisecond   // 下单排枪/重试随机抖动硬下限（防抖动跌破 50ms）
+	openingRetryAfterMaxWait            = 5 * time.Second         // 首发窗口遵循服务端 Retry-After 的安全封顶
+	restockRetryAfterMaxWait            = 10 * time.Second        // 回流/常规阶段遵循服务端 Retry-After 的安全封顶
 	saleStartWaitReportInterval         = time.Second
 	hotProjectCheckBefore               = 5 * time.Minute
 	hotProjectCheckAttempts             = 10
@@ -899,6 +905,8 @@ type staggeredCreateOutcome struct {
 	softBlocked        bool
 	softBlockResult    biliticket.OrderCreateResult
 	softBlockErr       error
+	notOpenYet         bool
+	retryAfter         time.Duration
 	hardRiskOrAuth     bool
 	tokenInvalidated   bool
 	deadlineHit        bool
@@ -1057,6 +1065,14 @@ launchLoop:
 					batchCancel()
 					return
 				}
+				if isCreateNotOpenYet(result) {
+					outcome.reachedHTTP200 = true
+					outcome.notOpenYet = true
+					outcome.lastResult = result
+					outcome.lastErr = createErr
+					outcome.lastFailedMessage = "创建订单失败：" + createErr.Error()
+					return
+				}
 				if isCreateSoftBlocked(result) {
 					outcome.reachedHTTP200 = true
 					outcome.softBlocked = true
@@ -1089,7 +1105,10 @@ launchLoop:
 					if stopThreshold <= 0 {
 						stopThreshold = 2
 					}
-					if outcome.rateLimitedCount >= stopThreshold {
+					if ra := biliticket.HTTPRetryAfter(createErr); ra > outcome.retryAfter {
+						outcome.retryAfter = ra
+					}
+					if outcome.retryAfter > 0 || outcome.rateLimitedCount >= stopThreshold {
 						stopLaunching()
 					}
 				} else if biliticket.HTTPStatusCode(createErr) == 0 {
@@ -1103,7 +1122,7 @@ launchLoop:
 		}()
 
 		if attempt < maxAttempts && pacing > 0 {
-			timer := time.NewTimer(pacing)
+			timer := time.NewTimer(applyOrderPacingJitter(pacing, orderPacingJitterFloor))
 			select {
 			case <-timer.C:
 			case <-stopLaunchCh:
@@ -1329,6 +1348,14 @@ orderLoop:
 				createErr = outcome.riskErr
 				createFailedMessage = "创建订单失败：" + outcome.riskErr.Error()
 				createRetryInterval = createErrorRetryInterval(outcome.riskResult, outcome.riskErr, proxyRuntime, interval)
+			} else if outcome.notOpenYet && outcome.rateLimitedCount == 0 {
+				consecutiveSoftBlocks = 0
+				notOpenWait := minDuration(interval, openingNotOpenRetryWait)
+				m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("开售边界暂未放闸（%d），%dms 后极速补枪。", outcome.lastResult.Code, notOpenWait.Milliseconds()))
+				if !m.wait(ctx, notOpenWait) {
+					return false
+				}
+				continue orderLoop
 			} else if outcome.softBlocked {
 				clearActivePrepared()
 				consecutiveSoftBlocks++
@@ -1396,12 +1423,26 @@ orderLoop:
 					}
 				}
 				if !burstHalted && time.Since(flowStartedAt) < openingHighDensityWindow {
-					if domainSwitchedClean {
+					if outcome.notOpenYet && outcome.rateLimitedCount == 0 {
+						notOpenWait := minDuration(interval, openingNotOpenRetryWait)
+						m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("开售边界暂未放闸（%d），%dms 后极速补枪。", outcome.lastResult.Code, notOpenWait.Milliseconds()))
+						if !m.wait(ctx, notOpenWait) {
+							return false
+						}
 						continue orderLoop
 					}
-					roundWait := plan.roundWait
+					if domainSwitchedClean && outcome.retryAfter <= 0 {
+						continue orderLoop
+					}
+					roundWait := applyOrderPacingJitter(plan.roundWait, orderPacingJitterFloor)
 					if allDomainsThrottled {
 						roundWait = minDuration(interval, allDomains429CooldownWait)
+					}
+					if outcome.retryAfter > 0 {
+						honored := minDuration(outcome.retryAfter, openingRetryAfterMaxWait)
+						if honored > roundWait {
+							roundWait = honored
+						}
 					}
 					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("高密度窗口第 %d 轮（%d 枪，429=%d）：%s，%dms 后继续。", openingRoundCount, outcome.attemptsDispatched, outcome.rateLimitedCount, createFailedMessage, roundWait.Milliseconds()))
 					if !m.wait(ctx, roundWait) {
@@ -1467,6 +1508,16 @@ orderLoop:
 						createRetryInterval = createErrorRetryInterval(result, createErr, proxyRuntime, interval)
 						break
 					}
+					if isCreateNotOpenYet(result) {
+						consecutiveSoftBlocks = 0
+						createFailedMessage = "创建订单失败：" + createErr.Error()
+						if createAttempt < plan.maxAttempts {
+							if !m.wait(ctx, minDuration(interval, openingNotOpenRetryWait)) {
+								return false
+							}
+						}
+						continue
+					}
 					if isCreateSoftBlocked(result) {
 						consecutiveSoftBlocks++
 						burstHalted = true
@@ -1501,6 +1552,12 @@ orderLoop:
 					createFailedMessage = "创建订单失败：" + createErr.Error()
 					if createAttempt < plan.maxAttempts {
 						retryGap := createAttemptRetryWait(result, createErr, interval, false)
+						if ra := biliticket.HTTPRetryAfter(createErr); ra > 0 {
+							honored := minDuration(ra, restockRetryAfterMaxWait)
+							if honored > retryGap {
+								retryGap = honored
+							}
+						}
 						if retryGap > 0 && !m.wait(ctx, retryGap) {
 							return false
 						}
@@ -1836,6 +1893,8 @@ prepareLoop:
 		var result biliticket.OrderCreateResult
 		var createErr error
 		createFailedMessage := ""
+		retryAfterWait := time.Duration(0)
+		notOpenFastRetry := false
 
 		if plan.active && plan.maxInFlight > 1 {
 			activePreparedBatches++
@@ -1876,6 +1935,11 @@ prepareLoop:
 				burstHalted = true
 				createErr = outcome.riskErr
 				createFailedMessage = prefix + "创建订单失败：" + outcome.riskErr.Error()
+			} else if outcome.notOpenYet && outcome.rateLimitedCount == 0 {
+				consecutiveSoftBlocks = 0
+				notOpenFastRetry = true
+				createErr = outcome.lastErr
+				createFailedMessage = prefix + outcome.lastFailedMessage
 			} else if outcome.softBlocked {
 				clearActivePrepared()
 				consecutiveSoftBlocks++
@@ -1896,6 +1960,9 @@ prepareLoop:
 			} else {
 				if outcome.reachedHTTP200 {
 					consecutiveSoftBlocks = 0
+				}
+				if outcome.retryAfter > 0 {
+					retryAfterWait = minDuration(outcome.retryAfter, openingRetryAfterMaxWait)
 				}
 				createErr = outcome.lastErr
 				if outcome.lastFailedMessage != "" {
@@ -1945,6 +2012,16 @@ prepareLoop:
 						}
 						continue prepareLoop
 					}
+					if isCreateNotOpenYet(result) {
+						consecutiveSoftBlocks = 0
+						createFailedMessage = prefix + "创建订单失败：" + createErr.Error()
+						if createAttempt < plan.maxAttempts {
+							if !m.wait(orderCtx, minDuration(interval, openingNotOpenRetryWait)) {
+								return
+							}
+						}
+						continue
+					}
 					if isCreateSoftBlocked(result) {
 						consecutiveSoftBlocks++
 						burstHalted = true
@@ -1959,6 +2036,12 @@ prepareLoop:
 					}
 					if biliticket.HTTPStatusCode(createErr) == 0 {
 						consecutiveSoftBlocks = 0
+					}
+					if ra := biliticket.HTTPRetryAfter(createErr); ra > 0 {
+						honored := minDuration(ra, openingRetryAfterMaxWait)
+						if honored > retryAfterWait {
+							retryAfterWait = honored
+						}
 					}
 					createFailedMessage = prefix + "创建订单失败：" + createErr.Error()
 					continue
@@ -1983,8 +2066,13 @@ prepareLoop:
 				createFailedMessage = prefix + "创建订单失败：未知错误"
 			}
 			retryWait := interval
-			if !burstHalted && cfg.openingBurstEnabled && time.Since(flowStartedAt) < openingHighDensityWindow {
-				retryWait = plan.roundWait
+			if notOpenFastRetry {
+				retryWait = minDuration(interval, openingNotOpenRetryWait)
+			} else if !burstHalted && cfg.openingBurstEnabled && time.Since(flowStartedAt) < openingHighDensityWindow {
+				retryWait = applyOrderPacingJitter(plan.roundWait, orderPacingJitterFloor)
+			}
+			if retryAfterWait > retryWait {
+				retryWait = retryAfterWait
 			}
 			if !m.retryConcurrentRunError(orderCtx, formatRetryMessage(createFailedMessage), checkedAt, retryWait, terminalReached, setWorkerRuntime) {
 				return
@@ -2260,6 +2348,12 @@ prepareLoop:
 				}
 			} else {
 				restockCooldownDuration = restock429CooldownWait
+			}
+		}
+		if outcome.retryAfter > 0 {
+			honored := minDuration(outcome.retryAfter, restockRetryAfterMaxWait)
+			if honored > restockCooldownDuration {
+				restockCooldownDuration = honored
 			}
 		}
 		if totalCreateAttempts >= maxCreateAttempts {
@@ -2834,11 +2928,39 @@ func isCreateHardRiskOrAuth(result biliticket.OrderCreateResult) bool {
 
 func isCreateSoftBlocked(result biliticket.OrderCreateResult) bool {
 	switch result.Code {
-	case 900001, 900002, 221, 80110765:
+	case 900001, 900002, 221:
 		return true
 	default:
 		return false
 	}
+}
+
+func isCreateNotOpenYet(result biliticket.OrderCreateResult) bool {
+	switch result.Code {
+	case 100041, 80110765:
+		return true
+	default:
+		return false
+	}
+}
+
+// applyOrderPacingJitter adds ±20% uniform jitter to normal order pacing/retry
+// intervals while enforcing a hard minimum floor (e.g. 50ms) so fixed-period
+// request spectra are avoided without ever violating safety bounds.
+func applyOrderPacingJitter(d time.Duration, floor time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if floor > 0 && d <= floor {
+		return floor
+	}
+	// Uniform factor in [0.80, 1.20]
+	factor := 0.80 + rand.Float64()*0.40
+	jittered := time.Duration(float64(d) * factor)
+	if floor > 0 && jittered < floor {
+		return floor
+	}
+	return jittered
 }
 
 func softBlockBackoffWait(streak int, floor time.Duration) time.Duration {
@@ -2880,7 +3002,12 @@ func saleStartLaunchTarget(task model.Task, saleStart time.Time, timeOffset time
 		return saleStart
 	}
 	if saleStart.After(nowWithOffset(timeOffset)) {
-		return saleStart.Add(saleStartSafetyBuffer)
+		span := saleStartSafetyBufferMax - saleStartSafetyBufferMin
+		jitter := time.Duration(0)
+		if span > 0 {
+			jitter = time.Duration(rand.Int63n(int64(span) + 1))
+		}
+		return saleStart.Add(saleStartSafetyBufferMin + jitter)
 	}
 	return saleStart
 }

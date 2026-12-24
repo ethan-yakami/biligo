@@ -112,6 +112,20 @@ func TestCreateV2StatusMessageHints(t *testing.T) {
 			want: "状态码：412，提示信息：触发风控",
 		},
 		{
+			name: "not open boundary 100041",
+			response: map[string]any{
+				"code": 100041,
+			},
+			want: "状态码：100041，提示信息：票档暂未开放购买",
+		},
+		{
+			name: "not open boundary 80110765",
+			response: map[string]any{
+				"code": 80110765,
+			},
+			want: "状态码：80110765，提示信息：票档暂未开放购买",
+		},
+		{
 			name: "unknown keeps api message",
 			response: map[string]any{
 				"code": 123456,
@@ -1102,4 +1116,57 @@ func TestBuildCreateRequestKeepsOfficialOrderCreateURLOnAlternateShowBase(t *tes
 	if got := stringValue(payload["orderCreateUrl"]); got != "https://show.bilibili.com/api/ticket/order/createV2" {
 		t.Fatalf("payload orderCreateUrl = %q, want official show.bilibili.com URL", got)
 	}
+}
+
+func TestDoJSONCapturesRetryAfterAndGaiaVoucherHeaders(t *testing.T) {
+	t.Run("429 retry-after seconds", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer server.Close()
+
+		client := NewClientWithBaseURL(server.Client(), server.URL)
+		var resp map[string]any
+		err := client.doJSON(context.Background(), http.MethodPost, server.URL+"/api/ticket/order/createV2", nil, "", nil, &resp)
+		if err == nil {
+			t.Fatal("expected error for HTTP 429")
+		}
+		if got := HTTPStatusCode(err); got != http.StatusTooManyRequests {
+			t.Fatalf("HTTPStatusCode = %d, want 429", got)
+		}
+		if got := HTTPRetryAfter(err); got != 2*time.Second {
+			t.Fatalf("HTTPRetryAfter = %v, want 2s", got)
+		}
+		if got := HTTPGaiaVoucher(err); got != "" {
+			t.Fatalf("HTTPGaiaVoucher = %q, want empty", got)
+		}
+		if !strings.Contains(err.Error(), "Retry-After=2s") {
+			t.Fatalf("error = %q, want Retry-After=2s diagnostic", err.Error())
+		}
+	})
+
+	t.Run("412 gaia voucher header", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("x-bili-gaia-vvoucher", "v123")
+			w.WriteHeader(http.StatusPreconditionFailed)
+		}))
+		defer server.Close()
+
+		client := NewClientWithBaseURL(server.Client(), server.URL)
+		var resp map[string]any
+		err := client.doJSON(context.Background(), http.MethodPost, server.URL+"/api/ticket/order/createV2", nil, "", nil, &resp)
+		if err == nil {
+			t.Fatal("expected error for HTTP 412")
+		}
+		if got := HTTPStatusCode(err); got != http.StatusPreconditionFailed {
+			t.Fatalf("HTTPStatusCode = %d, want 412", got)
+		}
+		if got := HTTPGaiaVoucher(err); got != "v123" {
+			t.Fatalf("HTTPGaiaVoucher = %q, want v123", got)
+		}
+		if !strings.Contains(err.Error(), "Gaia") {
+			t.Fatalf("error = %q, want Gaia diagnostic", err.Error())
+		}
+	})
 }

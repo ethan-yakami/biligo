@@ -3450,13 +3450,24 @@ func TestSuperModeRuntimeReorderByRTTAnd412Cooldown(t *testing.T) {
 }
 
 func TestIsCreateSoftBlockedCodes(t *testing.T) {
-	for _, code := range []int64{900001, 900002, 221, 80110765} {
+	for _, code := range []int64{900001, 900002, 221} {
 		if !isCreateSoftBlocked(biliticket.OrderCreateResult{Code: code}) {
 			t.Fatalf("expected code %d to be recognized as soft-blocked", code)
 		}
 	}
+	if isCreateSoftBlocked(biliticket.OrderCreateResult{Code: 80110765}) {
+		t.Fatal("code 80110765 (not-open boundary) must not be classified as soft-blocked")
+	}
 	if isCreateSoftBlocked(biliticket.OrderCreateResult{Code: 100009}) {
 		t.Fatal("code 100009 (sold out) must not be classified as soft-blocked")
+	}
+	for _, code := range []int64{100041, 80110765} {
+		if !isCreateNotOpenYet(biliticket.OrderCreateResult{Code: code}) {
+			t.Fatalf("expected code %d to be recognized as not-open boundary", code)
+		}
+	}
+	if isCreateNotOpenYet(biliticket.OrderCreateResult{Code: 900001}) {
+		t.Fatal("code 900001 must not be classified as not-open boundary")
 	}
 	if got := softBlockBackoffWait(1, 50*time.Millisecond); got != softBlockRetryWaitStep1 {
 		t.Fatalf("streak 1 backoff = %v, want %v", got, softBlockRetryWaitStep1)
@@ -3469,6 +3480,19 @@ func TestIsCreateSoftBlockedCodes(t *testing.T) {
 	}
 	if got := softBlockBackoffWait(1, time.Second); got != time.Second {
 		t.Fatalf("streak 1 with 1s floor = %v, want 1s", got)
+	}
+	for i := 0; i < 100; i++ {
+		j := applyOrderPacingJitter(100*time.Millisecond, 50*time.Millisecond)
+		if j < 80*time.Millisecond || j > 120*time.Millisecond {
+			t.Fatalf("jittered 100ms = %v, want in [80ms, 120ms]", j)
+		}
+		jFloor := applyOrderPacingJitter(55*time.Millisecond, 50*time.Millisecond)
+		if jFloor < 50*time.Millisecond || jFloor > 66*time.Millisecond {
+			t.Fatalf("jittered 55ms with 50ms floor = %v, want in [50ms, 66ms]", jFloor)
+		}
+		if got := applyOrderPacingJitter(40*time.Millisecond, 50*time.Millisecond); got != 50*time.Millisecond {
+			t.Fatalf("jittered 40ms with 50ms floor = %v, want 50ms", got)
+		}
 	}
 }
 
@@ -3542,5 +3566,124 @@ func TestRunnerSuperModeDoesNotSwitchOnPrepareBusinessErrorOr900001(t *testing.T
 	}
 	if gap := createTimes[1].Sub(createTimes[0]); gap < 500*time.Millisecond {
 		t.Fatalf("900001 retry gap = %v, want >= 500ms backoff", gap)
+	}
+}
+
+func TestRunnerNotOpenBoundary80110765FastRetriesWithoutBackoffOrDomainSwitch(t *testing.T) {
+	var createCalls atomic.Int32
+	var fallbackCalls atomic.Int32
+	var mu sync.Mutex
+	var createTimes []time.Time
+
+	primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ticket/order/prepare":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"token": "prepared-boundary"}})
+		case "/api/ticket/order/createV2":
+			mu.Lock()
+			createTimes = append(createTimes, time.Now())
+			mu.Unlock()
+			if createCalls.Add(1) == 1 {
+				writeRunnerJSON(t, w, map[string]any{"code": 80110765, "msg": "暂未开放购买"})
+				return
+			}
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"orderId": "ORDER-80110765-OK", "pay_money": 68000}})
+		case "/api/ticket/order/getPayParam":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"code_url": "https://pay.example.test/order/ORDER-80110765-OK"}})
+		default:
+			t.Fatalf("unexpected primary path: %s", r.URL.Path)
+		}
+	}))
+	defer primaryServer.Close()
+
+	fallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		t.Errorf("fallback server must NOT be used for 80110765 not-open boundary: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fallbackServer.Close()
+
+	originalBaseURLs := superModeBaseURLs
+	superModeBaseURLs = []string{primaryServer.URL, fallbackServer.URL}
+	t.Cleanup(func() {
+		superModeBaseURLs = originalBaseURLs
+	})
+
+	taskStore, task := createRunnableTaskWithPollInterval(t, 500)
+	defer taskStore.Close()
+	task = updateTaskSuperMode(t, taskStore, task, true)
+
+	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(primaryServer.Client(), primaryServer.URL), events.NewHub(), fakeTimeSync{})
+	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+
+	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
+	if updated.OrderID != "ORDER-80110765-OK" {
+		t.Fatalf("OrderID = %q, want ORDER-80110765-OK", updated.OrderID)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback calls = %d, want 0", fallbackCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createTimes) < 2 {
+		t.Fatalf("create calls = %d, want >= 2", len(createTimes))
+	}
+	if gap := createTimes[1].Sub(createTimes[0]); gap >= 300*time.Millisecond {
+		t.Fatalf("80110765 retry gap = %v, want fast retry < 300ms (no soft-block backoff)", gap)
+	}
+}
+
+func TestRunnerHonorsRetryAfterHeaderOn429(t *testing.T) {
+	var createCalls atomic.Int32
+	var mu sync.Mutex
+	var createTimes []time.Time
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ticket/order/prepare":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"token": "prepared-ra"}})
+		case "/api/ticket/order/createV2":
+			mu.Lock()
+			createTimes = append(createTimes, time.Now())
+			mu.Unlock()
+			if createCalls.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				writeRunnerJSON(t, w, map[string]any{"code": 429, "message": "too many requests"})
+				return
+			}
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"orderId": "ORDER-RETRY-AFTER", "pay_money": 68000}})
+		case "/api/ticket/order/getPayParam":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"code_url": "https://pay.example.test/order/ORDER-RETRY-AFTER"}})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	taskStore, task := createRunnableTaskWithPollInterval(t, 50)
+	defer taskStore.Close()
+	task = updateTaskSuperMode(t, taskStore, task, false)
+
+	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(server.Client(), server.URL), events.NewHub(), fakeTimeSync{})
+	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+
+	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
+	if updated.OrderID != "ORDER-RETRY-AFTER" {
+		t.Fatalf("OrderID = %q, want ORDER-RETRY-AFTER", updated.OrderID)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createTimes) < 2 {
+		t.Fatalf("create calls = %d, want >= 2", len(createTimes))
+	}
+	if gap := createTimes[1].Sub(createTimes[0]); gap < 850*time.Millisecond {
+		t.Fatalf("Retry-After 429 gap = %v, want >= 850ms", gap)
 	}
 }
