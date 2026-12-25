@@ -1170,3 +1170,76 @@ func TestDoJSONCapturesRetryAfterAndGaiaVoucherHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckSelectedTicketsStatusFastAllShortCircuitsOn412(t *testing.T) {
+	var mallCalls, infoByDateCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mall-search-items/items_detail/info":
+			mallCalls.Add(1)
+			w.WriteHeader(http.StatusPreconditionFailed)
+		case "/api/ticket/project/infoByDate":
+			infoByDateCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL(server.Client(), server.URL)
+	task := model.Task{
+		ProjectID: 1001701,
+		SelectedTickets: []model.TicketOption{
+			{
+				ProjectID:  1001701,
+				ScreenID:   2001,
+				SKUID:      3001,
+				ScreenName: "2026年01月01日",
+				Display:    "2026-01-01 - 普通票 - ¥108 - 【起售时间：2026-12-25 12:00:00】",
+			},
+		},
+	}
+	_, _, err := client.CheckSelectedTicketsStatusFastAll(context.Background(), task, "SESSDATA=test")
+	if err == nil {
+		t.Fatal("expected HTTP 412 error")
+	}
+	if HTTPStatusCode(err) != http.StatusPreconditionFailed {
+		t.Fatalf("HTTPStatusCode = %d, want 412", HTTPStatusCode(err))
+	}
+	if mallCalls.Load() != 1 || infoByDateCalls.Load() != 0 {
+		t.Fatalf("calls mall=%d infoByDate=%d, want 1/0 (short-circuit on 412)", mallCalls.Load(), infoByDateCalls.Load())
+	}
+}
+
+func TestFetchProjectPayloadBySelectedDatesIgnoresSaleStartDateInDisplay(t *testing.T) {
+	var requestedDates []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/ticket/project/infoByDate" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		requestedDates = append(requestedDates, r.URL.Query().Get("date"))
+		writeJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"screen_list": []any{}}})
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL(server.Client(), server.URL)
+	task := model.Task{
+		ProjectID: 1001701,
+		SelectedTickets: []model.TicketOption{
+			{
+				ProjectID:  1001701,
+				ScreenID:   2001,
+				SKUID:      3001,
+				ScreenName: "01月01日 场次",
+				Display:    "普通票 - ¥108 - 【起售时间：2026-12-25 12:00:00】",
+			},
+		},
+	}
+	_, _ = client.fetchProjectPayloadBySelectedDates(context.Background(), task, "SESSDATA=test")
+	for _, d := range requestedDates {
+		if d == "2026-12-25" {
+			t.Fatalf("infoByDate must not query sale-start date from Display: %v", requestedDates)
+		}
+	}
+}

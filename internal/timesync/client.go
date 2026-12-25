@@ -30,6 +30,7 @@ type Result struct {
 	AverageRTTMillis      int64
 	TotalSampleCount      int
 	AveragedSampleCount   int
+	Source                string
 	SyncedAt              time.Time
 	Samples               []Sample
 	AveragedSampleOffsets []int64
@@ -93,28 +94,44 @@ func (c *Client) Sync(ctx context.Context) (Result, error) {
 	return Aggregate(samples)
 }
 
-// SyncPrecise uses independent multi-server RFC 5905 NTP (4-timestamp minimum-delay
-// filter) when enabled, and falls back seamlessly to the warmed HTTPS timestamp
-// endpoint if UDP 123 is unavailable. Always targets exact T+0ms (0ms lead time).
+// SyncPrecise prefers Bilibili's own timestamp endpoint (1 warmup + 7 samples,
+// averaging the 3 lowest-RTT samples) so launch alignment matches Bilibili's
+// actual server clock. Multi-server RFC 5905 NTP is used only as a fallback
+// when the Bilibili endpoint is unreachable.
 func (c *Client) SyncPrecise(ctx context.Context) (Result, error) {
+	const preciseSamples = 7
+	_, _ = c.sample(ctx)
+	samples := make([]Sample, 0, preciseSamples)
+	for i := 0; i < preciseSamples; i++ {
+		sample, err := c.sample(ctx)
+		if err != nil {
+			break
+		}
+		samples = append(samples, sample)
+	}
+	if len(samples) >= 3 {
+		if res, err := AggregateLowRTT(samples); err == nil {
+			res.Source = "bilibili"
+			return res, nil
+		}
+	}
 	if len(c.ntpServers) > 0 {
 		ntpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, err := syncNTPMultiServer(ntpCtx, c.ntpServers)
 		cancel()
 		if err == nil {
+			res.Source = "ntp"
 			return res, nil
 		}
 	}
-	_, _ = c.sample(ctx)
-	samples := make([]Sample, 0, defaultSamples)
-	for i := 0; i < defaultSamples; i++ {
-		sample, err := c.sample(ctx)
-		if err != nil {
-			return Result{}, err
+	if len(samples) > 0 {
+		res, err := AggregateLowRTT(samples)
+		if err == nil {
+			res.Source = "bilibili"
 		}
-		samples = append(samples, sample)
+		return res, err
 	}
-	return AggregateLowRTT(samples)
+	return Result{}, errors.New("时间同步失败：Bilibili 时间接口与 NTP 均不可用")
 }
 
 func (c *Client) sample(ctx context.Context) (Sample, error) {
@@ -196,6 +213,7 @@ func Aggregate(samples []Sample) (Result, error) {
 		AverageRTTMillis:      roundDiv(rttTotal, int64(len(trimmed))),
 		TotalSampleCount:      len(samples),
 		AveragedSampleCount:   len(trimmed),
+		Source:                "bilibili",
 		SyncedAt:              time.Now(),
 		Samples:               samples,
 		AveragedSampleOffsets: offsets,
@@ -203,8 +221,8 @@ func Aggregate(samples []Sample) (Result, error) {
 }
 
 func AggregateLowRTT(samples []Sample) (Result, error) {
-	if len(samples) != defaultSamples {
-		return Result{}, fmt.Errorf("时间同步需要 %d 次采样，实际 %d 次", defaultSamples, len(samples))
+	if len(samples) < 3 {
+		return Result{}, fmt.Errorf("时间同步至少需要 3 次采样，实际 %d 次", len(samples))
 	}
 
 	ordered := append([]Sample(nil), samples...)
@@ -237,6 +255,7 @@ func AggregateLowRTT(samples []Sample) (Result, error) {
 		AverageRTTMillis:      roundDiv(rttTotal, int64(len(trimmed))),
 		TotalSampleCount:      len(samples),
 		AveragedSampleCount:   len(trimmed),
+		Source:                "bilibili",
 		SyncedAt:              time.Now(),
 		Samples:               samples,
 		AveragedSampleOffsets: offsets,

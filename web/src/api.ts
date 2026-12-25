@@ -4,6 +4,17 @@ export interface Health {
   time: string
 }
 
+export interface PortTimeSyncStatus {
+  synced: boolean
+  source: string
+  offsetMillis: number
+  minRttMillis: number
+  averageRttMillis: number
+  averagedSampleCount: number
+  totalSampleCount: number
+  syncedAt: string
+}
+
 export interface SessionSummary {
   status: string
   message: string
@@ -517,6 +528,8 @@ async function request<T>(path: string, options: APIRequestInit = {}): Promise<T
 
 export const api = {
   health: () => request<Health>('/api/health'),
+  getTimeSync: () => request<PortTimeSyncStatus>('/api/time-sync'),
+  syncPortTime: () => request<PortTimeSyncStatus>('/api/time-sync', { method: 'POST' }),
   session: () => request<SessionSummary>('/api/auth/session'),
   startQRLogin: () =>
     request<QRLoginStartResponse>('/api/auth/qr/start', { method: 'POST' }),

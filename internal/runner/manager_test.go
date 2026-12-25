@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1275,6 +1276,9 @@ func TestRunnerSuperModeSwitchesBaseURLOnCreateRiskCode(t *testing.T) {
 	taskStore, task := createRunnableTask(t)
 	defer taskStore.Close()
 	task = updateTaskSuperMode(t, taskStore, task, true)
+	proxyServer := newPassThroughProxyServer(t)
+	groupID := createProxyGroupForRunner(t, taskStore, proxyServer.URL)
+	task = updateTaskProxyGroupWithMode(t, taskStore, task, groupID, model.ProxyModeRoundRobin)
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
 	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
@@ -1364,6 +1368,9 @@ func TestRunnerSuperModeStartsWithPreferredBaseURLAndSwitchesNext(t *testing.T) 
 	taskStore, task := createRunnableTask(t)
 	defer taskStore.Close()
 	task = updateTaskSuperModeBase(t, taskStore, task, true, model.SuperModeBaseBiligo)
+	proxyServer := newPassThroughProxyServer(t)
+	groupID := createProxyGroupForRunner(t, taskStore, proxyServer.URL)
+	task = updateTaskProxyGroupWithMode(t, taskStore, task, groupID, model.ProxyModeRoundRobin)
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
 	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
@@ -1432,6 +1439,9 @@ func TestRunnerSuperModeSwitchesBaseURLOnCreateHTTP412(t *testing.T) {
 	taskStore, task := createRunnableTask(t)
 	defer taskStore.Close()
 	task = updateTaskSuperMode(t, taskStore, task, true)
+	proxyServer := newPassThroughProxyServer(t)
+	groupID := createProxyGroupForRunner(t, taskStore, proxyServer.URL)
+	task = updateTaskProxyGroupWithMode(t, taskStore, task, groupID, model.ProxyModeRoundRobin)
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
 	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
@@ -1521,6 +1531,9 @@ func TestRunnerSuperModeSwitchesBaseURLOnCreateBodyRiskCode(t *testing.T) {
 	taskStore, task := createRunnableTask(t)
 	defer taskStore.Close()
 	task = updateTaskSuperMode(t, taskStore, task, true)
+	proxyServer := newPassThroughProxyServer(t)
+	groupID := createProxyGroupForRunner(t, taskStore, proxyServer.URL)
+	task = updateTaskProxyGroupWithMode(t, taskStore, task, groupID, model.ProxyModeRoundRobin)
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
 	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
@@ -1608,6 +1621,9 @@ func TestRestockModeSuperModeSwitchesBaseURLOnCreateRiskCode(t *testing.T) {
 	taskStore, task := createRestockTask(t, model.DurationModeUnlimited, "")
 	defer taskStore.Close()
 	task = updateTaskSuperMode(t, taskStore, task, true)
+	proxyServer := newPassThroughProxyServer(t)
+	groupID := createProxyGroupForRunner(t, taskStore, proxyServer.URL)
+	task = updateTaskProxyGroupWithMode(t, taskStore, task, groupID, model.ProxyModeRoundRobin)
 
 	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
 	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
@@ -3099,8 +3115,8 @@ func TestRunnerStaggeredPipeliningDoesNotWaitForSlowFirst429(t *testing.T) {
 	if updated.OrderID != "ORDER-STAGGERED-2" {
 		t.Fatalf("OrderID = %q, want ORDER-STAGGERED-2", updated.OrderID)
 	}
-	if elapsed >= 280*time.Millisecond {
-		t.Fatalf("Shot #2 should have fired at +60ms without waiting 350ms for Shot #1, but total elapsed = %v", elapsed)
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("opening round 1 must be strict single-flight (wait for slow Shot #1 before Shot #2), got elapsed = %v", elapsed)
 	}
 }
 
@@ -3564,8 +3580,85 @@ func TestRunnerSuperModeDoesNotSwitchOnPrepareBusinessErrorOr900001(t *testing.T
 	if len(createTimes) < 2 {
 		t.Fatalf("create calls = %d, want >= 2", len(createTimes))
 	}
-	if gap := createTimes[1].Sub(createTimes[0]); gap < 500*time.Millisecond {
-		t.Fatalf("900001 retry gap = %v, want >= 500ms backoff", gap)
+	if gap := createTimes[1].Sub(createTimes[0]); gap < 140*time.Millisecond || gap > 450*time.Millisecond {
+		t.Fatalf("opening 900001 fast retry gap = %v, want jittered range [140ms, 450ms] (no burstHalted freeze)", gap)
+	}
+}
+
+func newPassThroughProxyServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outReq := r.Clone(r.Context())
+		outReq.RequestURI = ""
+		resp, err := http.DefaultTransport.RoundTrip(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vv := range resp.Header {
+			for _, v := range vv {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestRunnerDirectIP412DoesNotSwitchDomain(t *testing.T) {
+	originalWait := noProxyCreate412RetryWait
+	noProxyCreate412RetryWait = 60 * time.Millisecond
+	t.Cleanup(func() { noProxyCreate412RetryWait = originalWait })
+
+	var firstCreateCalls atomic.Int32
+	var fallbackCalls atomic.Int32
+	firstServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/ticket/order/prepare":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"token": "tok-direct-412"}})
+		case "/api/ticket/order/createV2":
+			if firstCreateCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"code":412,"message":"risk"}`))
+				return
+			}
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"orderId": "ORDER-DIRECT-412", "pay_money": 68000}})
+		case "/api/ticket/order/getPayParam":
+			writeRunnerJSON(t, w, map[string]any{"code": 0, "data": map[string]any{"code_url": "https://pay.example.test/order/ORDER-DIRECT-412"}})
+		default:
+			t.Fatalf("unexpected primary path: %s", r.URL.Path)
+		}
+	}))
+	defer firstServer.Close()
+	fallbackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		t.Errorf("direct-IP HTTP 412 must NOT switch to fallback domain: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fallbackServer.Close()
+
+	originalBaseURLs := superModeBaseURLs
+	superModeBaseURLs = []string{firstServer.URL, fallbackServer.URL}
+	t.Cleanup(func() { superModeBaseURLs = originalBaseURLs })
+
+	taskStore, task := createRunnableTask(t)
+	defer taskStore.Close()
+	task = updateTaskSuperMode(t, taskStore, task, true)
+
+	manager := NewManagerWithTimeSync(taskStore, biliticket.NewClientWithBaseURL(firstServer.Client(), firstServer.URL), events.NewHub(), fakeTimeSync{})
+	if _, err := manager.Dispatch(context.Background(), task.ID); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	updated := waitForTaskStatus(t, taskStore, task.ID, "waiting_payment")
+	if updated.OrderID != "ORDER-DIRECT-412" {
+		t.Fatalf("OrderID = %q, want ORDER-DIRECT-412", updated.OrderID)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallbackCalls = %d, want 0", fallbackCalls.Load())
 	}
 }
 

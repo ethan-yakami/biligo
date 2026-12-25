@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/fdcs99/biligo/internal/biliauth"
@@ -629,8 +628,6 @@ func (c *Client) CheckSelectedTicketsStatusFast(ctx context.Context, task model.
 // CheckSelectedTicketsStatusFastAll returns all currently purchasable selected
 // ticket options in the user's configured priority order, allowing callers to
 // pivot immediately to the next available tier on 100009 without re-polling.
-var restockCDNRotator atomic.Uint64
-
 func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task model.Task, cookie string) ([]model.TicketOption, int, error) {
 	selected := selectedTicketSet(task.SelectedTickets)
 	if len(selected) == 0 {
@@ -639,47 +636,48 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 
 	var payload projectPayload
 	var err error
+	usedDateFallback := false
 	// Strictly restock-only fast-path: if primary project endpoints recently dropped
 	// screenList for this project, go straight to infoByDate for 60s instead of
-	// wasting 3 failed requests per poll. Never affects opening rush (Prepare/Create).
+	// wasting repeated failed requests per poll. Never affects opening rush (Prepare/Create).
 	if c.screenListMem.isDegraded(task.ProjectID) {
 		if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
 			payload, err = datePayload, nil
+			usedDateFallback = true
 		}
 	}
 	if payload.ID == 0 {
 		if c.supportsTicketNativeProjectEndpoint() {
-			primaryBase := strings.TrimRight(strings.TrimSpace(c.showBaseURL), "/")
-			altBase := "https://www.bilibili.cn"
-			if strings.EqualFold(primaryBase, altBase) {
-				altBase = "https://show.bilibili.com"
-			}
-			// Rotate 1/3 of restock polls to the alternate official CDN cluster (www.bilibili.cn)
-			// to break single-edge CDN cache lag and keep both HTTP/2 connections warm.
-			firstBase, secondBase := primaryBase, altBase
-			if strings.EqualFold(primaryBase, defaultShowBaseURL) && restockCDNRotator.Add(1)%3 == 0 {
-				firstBase, secondBase = altBase, primaryBase
-			}
-			payload, err = c.WithShowBaseURL(firstBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
+			payload, err = c.fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
 			if err != nil {
-				altPayload, altErr := c.WithShowBaseURL(secondBase).fetchProjectPayloadV2(ctx, task.ProjectID, cookie)
-				if altErr == nil {
-					payload, err = altPayload, nil
+				// Short-circuit immediately on HTTP 412 / 429 so a single rate-limit/WAF
+				// response never fans out into a 4x request amplification storm.
+				if status := HTTPStatusCode(err); status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests {
+					return nil, 0, err
 				}
-			}
-			if err != nil {
 				// Keep the existing mall endpoint as a final compatibility path.
 				payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
+				if err != nil {
+					if status := HTTPStatusCode(err); status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests {
+						return nil, 0, err
+					}
+				}
 			}
 		} else {
 			payload, err = c.fetchProjectPayloadNew(ctx, task.ProjectID, cookie)
+			if err != nil {
+				if status := HTTPStatusCode(err); status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests {
+					return nil, 0, err
+				}
+			}
 		}
 		if err != nil {
 			// Final fallback: probe /api/ticket/project/infoByDate directly using
-			// known dates extracted from SelectedTickets when project summary endpoints drop screenList.
+			// event dates extracted strictly from ScreenName when project summary
+			// endpoints return 200 OK without screenList.
 			if datePayload, ok := c.fetchProjectPayloadBySelectedDates(ctx, task, cookie); ok {
 				payload, err = datePayload, nil
-				c.screenListMem.markDegraded(task.ProjectID, 60*time.Second)
+				usedDateFallback = true
 			}
 		}
 	}
@@ -753,6 +751,9 @@ func (c *Client) CheckSelectedTicketsStatusFastAll(ctx context.Context, task mod
 
 	if checkedCount == 0 {
 		return nil, 0, errors.New("未在最新票务信息中找到已选票种")
+	}
+	if usedDateFallback {
+		c.screenListMem.markDegraded(task.ProjectID, 60*time.Second)
 	}
 	if len(available) == 0 {
 		return nil, checkedCount, nil
@@ -1283,13 +1284,12 @@ func (c *Client) fetchProjectPayloadBySelectedDates(ctx context.Context, task mo
 	seenDates := make(map[string]struct{})
 	dates := make([]string, 0, len(task.SelectedTickets))
 	for _, ticket := range task.SelectedTickets {
-		for _, candidate := range []string{ticket.ScreenName, ticket.Display} {
-			if match := selectedTicketDatePattern.FindString(candidate); match != "" {
-				if _, exists := seenDates[match]; !exists {
-					seenDates[match] = struct{}{}
-					dates = append(dates, match)
-				}
-				break
+		// Only inspect ScreenName — never Display, which contains "【起售时间：YYYY-MM-DD HH:MM:SS】"
+		// and caused infoByDate to query the sale-start date instead of the event date.
+		if match := selectedTicketDatePattern.FindString(ticket.ScreenName); match != "" {
+			if _, exists := seenDates[match]; !exists {
+				seenDates[match] = struct{}{}
+				dates = append(dates, match)
 			}
 		}
 	}

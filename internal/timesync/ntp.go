@@ -190,6 +190,7 @@ func AggregateNTPMinDelay(samples []Sample) (Result, error) {
 		AverageRTTMillis:      roundDiv(rttTotal, int64(len(trimmed))),
 		TotalSampleCount:      len(samples),
 		AveragedSampleCount:   len(trimmed),
+		Source:                "ntp",
 		SyncedAt:              time.Now(),
 		Samples:               samples,
 		AveragedSampleOffsets: offsets,

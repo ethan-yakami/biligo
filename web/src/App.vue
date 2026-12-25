@@ -39,6 +39,7 @@ import type {
   Health,
   Notification,
   NotificationInput,
+  PortTimeSyncStatus,
   ProxyGroup,
   ProxyGroupInput,
   ProxyNode,
@@ -98,6 +99,8 @@ const loading = ref(false)
 const error = ref('')
 const notice = ref('')
 const health = ref<Health | null>(null)
+const portTimeSync = ref<PortTimeSyncStatus | null>(null)
+const syncingPortTime = ref(false)
 const session = ref<SessionSummary | null>(null)
 const mobileNavOpen = ref(false)
 
@@ -414,9 +417,31 @@ async function run(action: () => Promise<void>, success?: string) {
   }
 }
 
+async function handleSyncPortTime() {
+  syncingPortTime.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const data = await api.syncPortTime()
+    portTimeSync.value = data
+    const srcLabel = data.source === 'ntp' ? 'NTP 兜底' : 'B站原生'
+    const sign = data.offsetMillis >= 0 ? '+' : ''
+    notice.value = `本端口校时完成（${srcLabel}）：偏差 ${sign}${data.offsetMillis}ms，最低RTT ${data.minRttMillis}ms（均值 ${data.averageRttMillis}ms）`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    syncingPortTime.value = false
+  }
+}
+
 async function loadAll() {
   await run(async () => {
     health.value = await api.health()
+    try {
+      portTimeSync.value = await api.getTimeSync()
+    } catch {
+      // ignore if older backend doesn't expose /api/time-sync
+    }
 
     const [sessionData, accountData, notificationData, proxyGroupData, historyData, taskData, logData, bwsTaskData, bwsLogData] = await Promise.all([
       api.session(),
@@ -2709,6 +2734,10 @@ onUnmounted(() => {
           <h2>{{ sections.find((section) => section.key === activeSection)?.label }}</h2>
         </div>
         <div class="topbar-actions">
+          <el-tag v-if="portTimeSync?.synced" :type="portTimeSync.source === 'ntp' ? 'warning' : 'success'" effect="plain">
+            {{ portTimeSync.source === 'ntp' ? 'NTP' : 'B站' }} {{ portTimeSync.offsetMillis >= 0 ? '+' : '' }}{{ portTimeSync.offsetMillis }}ms / RTT {{ portTimeSync.minRttMillis }}ms
+          </el-tag>
+          <el-button :loading="syncingPortTime" @click="handleSyncPortTime">本端口校时</el-button>
           <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
         </div>
       </header>

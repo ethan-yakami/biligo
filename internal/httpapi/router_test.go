@@ -670,6 +670,30 @@ func TestWebUIRoutesDoNotInterceptAPI(t *testing.T) {
 	}
 }
 
+func TestGetTimeSyncStatusEndpoint(t *testing.T) {
+	taskStore, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer taskStore.Close()
+
+	router := newTestRouter(taskStore)
+	req := httptest.NewRequest(http.MethodGet, "/api/time-sync", nil)
+	req.Host = "127.0.0.1:8080"
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /api/time-sync status = %d, body = %s", resp.Code, resp.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/time-sync: %v", err)
+	}
+	if _, ok := payload["synced"]; !ok {
+		t.Fatalf("missing synced field: %#v", payload)
+	}
+}
+
 func newTestRouter(taskStore *store.Store) *gin.Engine {
 	return NewRouter(taskStore, applog.NewWithWriter([]string{"none"}, nil))
 }

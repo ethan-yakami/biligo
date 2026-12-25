@@ -114,8 +114,11 @@ func TestClientSyncPreciseWarmsConnectionBeforeSampling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncPrecise: %v", err)
 	}
-	if calls != 6 {
-		t.Fatalf("calls = %d, want 6 (1 warmup + 5 samples)", calls)
+	if calls != 8 {
+		t.Fatalf("calls = %d, want 8 (1 warmup + 7 samples)", calls)
+	}
+	if result.Source != "bilibili" {
+		t.Fatalf("Source = %q, want bilibili", result.Source)
 	}
 	if result.AveragedSampleCount != 3 {
 		t.Fatalf("AveragedSampleCount = %d, want 3", result.AveragedSampleCount)

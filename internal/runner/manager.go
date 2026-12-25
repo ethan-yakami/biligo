@@ -44,9 +44,23 @@ type Manager struct {
 	notifier   *notify.Service
 	restockBus *restockPollBus
 
+	portClockMu sync.Mutex
+	portClock   timesync.Result
+
 	mu      sync.Mutex
 	running map[int64]context.CancelFunc
 	wg      sync.WaitGroup
+}
+
+type PortTimeSyncStatus struct {
+	Synced              bool   `json:"synced"`
+	Source              string `json:"source"`
+	OffsetMillis        int64  `json:"offsetMillis"`
+	MinRTTMillis        int64  `json:"minRttMillis"`
+	AverageRTTMillis    int64  `json:"averageRttMillis"`
+	AveragedSampleCount int    `json:"averagedSampleCount"`
+	TotalSampleCount    int    `json:"totalSampleCount"`
+	SyncedAt            string `json:"syncedAt"`
 }
 
 const (
@@ -64,16 +78,17 @@ const (
 	hotProjectCheckAttempts             = 10
 	hotProjectCheckRetryInterval        = 100 * time.Millisecond
 	saleStartWarmupBefore               = 30 * time.Second
-	saleStartWarmupRequestCount         = 5
+	saleStartWarmupRequestCount         = 2
 	saleStartResyncBefore               = 15 * time.Second // 开售前 15 秒二次精准校时
 	saleStartResyncMinAge               = 10 * time.Second // 距上次校时超过 10 秒才复校
+	portClockReuseMaxAge                = 8 * time.Second  // 同端口多任务 8 秒内共享一次精准校时结果
 	saleStartKeepAliveBefore            = 5 * time.Second  // 开售前 5 秒发 1 次轻量保活 HEAD
 	saleStartKeepAliveMinWarmupGap      = 10 * time.Second // 距预热超过 10 秒才补发保活
 	defaultProxyAPIPullBefore           = 5 * time.Minute
 	proxyAPIPullMaxAttempts             = 3
 	createOrderAttemptsPerPrepare       = 4
 	restockCheckTimeout                 = 1600 * time.Millisecond
-	restockKeepAliveInterval            = 12 * time.Second
+	restockKeepAliveInterval            = 45 * time.Second
 	restockKeepAliveTimeout             = 2 * time.Second
 	restockTimeSyncInterval             = 30 * time.Minute
 	restockHeartbeatLogInterval         = time.Minute
@@ -83,7 +98,7 @@ const (
 	restock429SwitchWait                = 150 * time.Millisecond  // 回流切域名后的短换气，避免1秒内连撞十几次429
 	restock429CooldownWait              = 350 * time.Millisecond  // 回流全域名触发 429 时的退避恢复等待
 	restockSoftBlockRetryWait           = 600 * time.Millisecond  // 回流触发 900001 后的首档换气退避
-	restock412BackoffWait               = 12 * time.Second        // 回流单IP全域名412时的保护性退避
+	restock412BackoffWait               = 15 * time.Second        // 回流单IP 412 时的保护性退避
 	restockInventoryMissLimit           = 2
 	restockHotWaveDuration              = 30 * time.Second
 	restockHotWaveMinInterval           = 65 * time.Millisecond
@@ -97,23 +112,25 @@ const (
 	superModeRateLimitSwitchThreshold   = 1                       // SuperMode 开启时遇 429 切换已预热域名
 	superMode412CooldownDuration        = 90 * time.Second        // 单域名触发 412 后的冷却隔离时间
 	allDomains429CooldownWait           = 320 * time.Millisecond  // 全域名均触发 429 时的换气退避，防止累计 429 撞破 412 红线
-	softBlockRetryWaitStep1             = 600 * time.Millisecond  // 900001/900002/221 软风控第 1 档退避（给滑动窗口留出解封时间）
-	softBlockRetryWaitStep2             = 1500 * time.Millisecond // 连续第 2 次软风控退避
-	softBlockRetryWaitStep3             = 2800 * time.Millisecond // 连续 3 次及以上软风控退避封顶
+	openingSoftBlockRetryWait           = 240 * time.Millisecond  // 开售前 25s 遇 900001 快速抖动重试（150~350ms 区间，不拉爆退避）
+	openingSoftBlockRetryFloor          = 150 * time.Millisecond  // 开售期 900001 重试下限
+	softBlockRetryWaitStep1             = 600 * time.Millisecond  // 回流/常规 900001/900002/221 软风控第 1 档退避
+	softBlockRetryWaitStep2             = 1200 * time.Millisecond // 连续第 2 次软风控退避
+	softBlockRetryWaitStep3             = 2000 * time.Millisecond // 连续 3 次及以上软风控退避封顶
 	softBlockCTokenResetStride          = 3                       // 连续 3 次软风控才重置 cToken，避免高频伪造刷新指纹
 	hybridSoldOutEarlyExitMinElapsed    = 12 * time.Second        // 混合模式开售满 12 秒后才允许售罄早退
 	hybridSoldOutEarlyExitStreak        = 3                       // 连续确认 3 次库存不足即提前转入回流
 	hybridNoProxy412EarlyExitStreak     = 2                       // 无代理且无可切健康域名时连续 412 提前熔断保护 IP
 	burstGCGuardMaxDuration             = 28 * time.Second        // 冲刺期禁 GC 兜底恢复时间
 	burstGCMemoryLimitBytes             = 512 << 20               // 禁 GC 期间 512MB 内存硬上限兜底
-	openingBurstCreateAttempts          = 4                       // 第 1 轮首发波：4 枪错峰排枪
-	openingRound1Pacing                 = 120 * time.Millisecond  // 第 1 轮排枪节拍（健康首枪 <120ms 零并发，慢首枪 +120ms 补射）
-	openingRound1MaxInFlight            = 2                       // 第 1 轮 HTTP/2 最大在途并发数
+	openingBurstCreateAttempts          = 4                       // 第 1 轮首发波：4 枪单飞响应驱动排枪
+	openingRound1Pacing                 = 120 * time.Millisecond  // 第 1 轮排枪节拍
+	openingRound1MaxInFlight            = 1                       // 第 1 轮严格单飞（防同 token 并发自撞 900001）
 	openingPhaseAPacing                 = 140 * time.Millisecond  // 0~8s 破冰期排枪节拍
-	openingPhaseAMaxInFlight            = 2                       // 0~8s 最大在途并发数
+	openingPhaseAMaxInFlight            = 1                       // 0~8s 严格单飞
 	openingPhaseARoundWait              = 120 * time.Millisecond  // 0~8s 跨轮 re-prepare 间隔
 	openingPhaseBPacing                 = 180 * time.Millisecond  // 8~25s 持续高压期排枪节拍
-	openingPhaseBMaxInFlight            = 2                       // 8~25s 最大在途并发数
+	openingPhaseBMaxInFlight            = 1                       // 8~25s 严格单飞
 	openingPhaseBRoundWait              = 180 * time.Millisecond  // 8~25s 跨轮 re-prepare 间隔
 	openingBurstPrepareRetryWait        = 60 * time.Millisecond   // 前 10 秒 prepare 瞬时拥堵极短重试间隔
 	openingBurstCreateRetryWait         = 50 * time.Millisecond   // 常规非 429 瞬时失败的微间隔
@@ -494,9 +511,6 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 		cancel()
 	}
 
-	if proxyRuntime == nil && m.ticket != nil && !recentlySynced {
-		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
-	}
 	if m.shouldEnrichTaskCookie(cookie) {
 		enrichCtx, cancelEnrich := context.WithTimeout(ctx, 2500*time.Millisecond)
 		cookie = m.maybeEnrichTaskCookie(enrichCtx, taskID, task.AccountID, cookie, proxyRuntime)
@@ -511,8 +525,8 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 	lastHeartbeatLog := time.Time{}
 	lastHeartbeatMessage := ""
 	blockedRestockUntil := make(map[string]time.Time)
-	lastCrossPortSignalMs := make(map[string]int64)
 	hotWaveUntil := time.Time{}
+	restockSoftBlockStreak := 0
 	cachedTask := task
 	cachedVersion := m.store.TaskConfigVersion()
 
@@ -568,31 +582,44 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			lastTimeSync = time.Now()
 		}
 		checkedAt := checkedAtText()
+		if proxyRuntime == nil {
+			if cooldown := directEgress412Remaining(); cooldown > 0 {
+				message := fmt.Sprintf("检测到本机直连 IP 处于全局 412 静默熔断中，剩余 %ds，暂停查票保护 IP。", int((cooldown+time.Second-1)/time.Second))
+				m.setRuntimeWithCheckedAt(taskID, "running", message, "warn", checkedAt)
+				if !m.wait(ctx, cooldown) {
+					return
+				}
+				continue
+			}
+		}
 		checkStartedAt := time.Now()
 		effectiveInterval := applyRestockPollJitter(restockEffectivePollInterval(interval, hotWaveUntil, saleStartTime, nowWithOffset(timeOffset)))
 
-		var availableOptions []model.TicketOption
-		var checkedCount int
-		var err error
-		wokeBySignal := false
-		if sigOpt, ok := pollCrossPortRestockSignal(latestTask.SelectedTickets, lastCrossPortSignalMs); ok {
-			availableOptions = []model.TicketOption{sigOpt}
-			checkedCount = len(latestTask.SelectedTickets)
-			wokeBySignal = true
-		} else {
-			checkCtx, cancelCheck := context.WithTimeout(ctx, restockCheckTimeout)
-			availableOptions, checkedCount, err = m.restockBus.Check(checkCtx, latestTask, func(c context.Context) ([]model.TicketOption, int, error) {
-				return m.ticketClient(proxyRuntime).CheckSelectedTicketsStatusFastAll(c, latestTask, cookie)
-			})
-			cancelCheck()
-		}
+		checkCtx, cancelCheck := context.WithTimeout(ctx, restockCheckTimeout)
+		availableOptions, checkedCount, err := m.restockBus.Check(checkCtx, latestTask, func(c context.Context) ([]model.TicketOption, int, error) {
+			return m.ticketClient(proxyRuntime).CheckSelectedTicketsStatusFastAll(c, latestTask, cookie)
+		})
+		cancelCheck()
 		if err != nil {
+			if proxyRuntime == nil && biliticket.HTTPStatusCode(err) == http.StatusPreconditionFailed {
+				if cooldown := recordDirectEgress412(); cooldown > 0 {
+					message := fmt.Sprintf("查票触发 HTTP 412，已开启本机直连跨端口静默熔断 %ds（停止所有查票/下单保护 IP）。", int(cooldown.Seconds()))
+					m.setRuntimeWithCheckedAt(taskID, "running", message, "warn", checkedAt)
+					if !m.wait(ctx, cooldown) {
+						return
+					}
+					continue
+				}
+			}
 			message := formatRetryMessage("票种状态检测失败：" + err.Error())
 			m.setRuntimeWithCheckedAt(taskID, "running", message, "warn", checkedAt)
-			if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
+			if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
 				return
 			}
 			continue
+		}
+		if proxyRuntime == nil {
+			clearDirectEgress412()
 		}
 
 		if len(availableOptions) > 0 {
@@ -602,11 +629,6 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			attemptedAny := false
 			for _, option := range availableOptions {
 				key := restockTicketKey(option)
-				if !wokeBySignal {
-					if sigMs := publishCrossPortRestockSignal(option); sigMs > 0 && key != "" {
-						lastCrossPortSignalMs[key] = sigMs
-					}
-				}
 				if key != "" {
 					if until, blocked := blockedRestockUntil[key]; blocked && time.Now().Before(until) {
 						continue
@@ -616,9 +638,6 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 				matchedTask := taskWithMatchedTicket(latestTask, option)
 				m.publishTask(matchedTask)
 				detectLogMsg := "检测到票档可购买，开始准备订单。"
-				if wokeBySignal {
-					detectLogMsg = "收到跨端口余票广播信号，跳过缓存等待立即抢单！"
-				}
 				go func(ticket model.TicketOption, quantity int, checkedAt string, logMsg string) {
 					if err := m.store.UpdateTaskMatchedTicketFast(context.Background(), taskID, ticket, quantity, checkedAt); err != nil {
 						m.appendTaskLogAsync(taskID, "warn", "异步保存命中票档失败："+err.Error())
@@ -629,7 +648,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 						m.publishLog(log)
 					}
 				}(option, latestTask.Quantity, checkedAt, detectLogMsg)
-				attemptResult := m.runRestockOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, matchedTask, timeOffset)
+				attemptResult := m.runRestockOrderAttemptWithStreak(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, matchedTask, timeOffset, &restockSoftBlockStreak)
 				if attemptResult == orderAttemptRetryDetection {
 					m.restockBus.Invalidate(latestTask)
 					if key != "" {
@@ -647,7 +666,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			if !attemptedAny && m.store != nil {
 				_ = m.store.TouchTaskCheckedAt(context.Background(), taskID, checkedAt)
 			}
-			if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
+			if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
 				return
 			}
 			continue
@@ -668,7 +687,7 @@ func (m *Manager) runRestock(ctx context.Context, taskID int64, cookie string, t
 			lastHeartbeatLog = time.Now()
 			lastHeartbeatMessage = heartbeatMessage
 		}
-		if !m.waitOrRestockSignal(ctx, remainingPollDelay(effectiveInterval, checkStartedAt), latestTask.SelectedTickets, lastCrossPortSignalMs) {
+		if !m.wait(ctx, remainingPollDelay(effectiveInterval, checkStartedAt)) {
 			return
 		}
 	}
@@ -783,14 +802,13 @@ func maxInt(value int, fallback int) int {
 	return fallback
 }
 
-func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, saleStart time.Time, timeOffset time.Duration) {
+func (m *Manager) runRestockKeepAlive(ctx context.Context, _ int64, proxyRuntime *taskProxyRuntime, _ *superModeRuntime, saleStart time.Time, timeOffset time.Duration) {
 	if m.ticket == nil {
 		return
 	}
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 	lastKeepAlive := time.Now()
-	lastEdgeRefresh := time.Now()
 	prewarmedWave := make(map[time.Duration]bool)
 	doWarmup := func() {
 		client := m.ticketClient(proxyRuntime)
@@ -799,14 +817,6 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 		}
 		keepCtx, cancel := context.WithTimeout(ctx, restockKeepAliveTimeout)
 		_ = client.WarmupShow(keepCtx, 1)
-		if superRuntime != nil {
-			for _, baseURL := range superRuntime.baseURLs {
-				if !strings.HasPrefix(strings.ToLower(baseURL), "https://") || isSlowSuperModeFallback(baseURL) {
-					continue
-				}
-				_ = client.WarmupBaseURL(keepCtx, baseURL, 1)
-			}
-		}
 		cancel()
 		lastKeepAlive = time.Now()
 	}
@@ -815,10 +825,6 @@ func (m *Manager) runRestockKeepAlive(ctx context.Context, taskID int64, proxyRu
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if proxyRuntime == nil && time.Since(lastEdgeRefresh) >= 15*time.Minute {
-				m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, false)
-				lastEdgeRefresh = time.Now()
-			}
 			// Zero-risk pre-warm 10s before T+5m / T+10m / T+15m unpaid order release waves
 			waveTriggered := false
 			if !saleStart.IsZero() {
@@ -1141,6 +1147,14 @@ launchLoop:
 
 func (m *Manager) runOrderFlowWithDeadline(ctx context.Context, taskID int64, cookie string, interval time.Duration, deadlineExceeded func() bool, beforeAttempt func(), deadlineStatus string, deadlineMessage string, deadlineLevel string, payParamDeadlineMessage string, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, cfg rushFlowConfig) bool {
 	cachedTask := cfg.initialTask
+	if proxyRuntime == nil && cfg.openingBurstEnabled {
+		if slotWait := reserveDirectOpeningSlot(); slotWait > 0 {
+			m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("本机直连多端口错峰发射闸门：延后 %dms 起跳，避免同 IP 齐射撞墙。", slotWait.Milliseconds()))
+			if !m.wait(ctx, slotWait) {
+				return false
+			}
+		}
+	}
 	flowStartedAt := time.Now()
 	openingRoundCount := 0
 	totalCreateCount := 0
@@ -1169,7 +1183,7 @@ func (m *Manager) runOrderFlowWithDeadline(ctx context.Context, taskID int64, co
 		activePreparedBatches = 0
 	}
 
-orderLoop:
+	orderLoop:
 	for {
 		if ctx.Err() != nil {
 			return false
@@ -1194,8 +1208,29 @@ orderLoop:
 		}
 		checkedAt := checkedAtText()
 
+		if proxyRuntime == nil {
+			if cooldown := directEgress412Remaining(); cooldown > 0 {
+				m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("本机直连 IP 处于全局 412 静默熔断中，剩余 %ds，暂停下单保护 IP。", int((cooldown+time.Second-1)/time.Second)))
+				if !m.wait(ctx, cooldown) {
+					return false
+				}
+				continue
+			}
+		}
+
 		if beforeAttempt != nil {
 			beforeAttempt()
+		}
+		releaseUIDTurn, gotUIDTurn := acquireUIDOrderTurn(ctx, cookie, uidDefaultMinSpacing)
+		if !gotUIDTurn {
+			return false
+		}
+		turnReleased := false
+		releaseTurn := func() {
+			if !turnReleased {
+				turnReleased = true
+				releaseUIDTurn()
+			}
 		}
 		client := m.orderTicketClientWithOffset(proxyRuntime, superRuntime, cfg.timeOffset)
 		currentBaseURL := ""
@@ -1236,21 +1271,49 @@ orderLoop:
 			}
 			prepareElapsed = time.Since(roundStart)
 			if err != nil {
+				releaseTurn()
 				clearActivePrepared()
 				if m.switchProxyOnRequestError(ctx, taskID, proxyRuntime, err) {
 					continue
 				}
-				if biliticket.HTTPStatusCode(err) == 412 && superRuntime != nil {
-					superRuntime.mark412Cooldown(superMode412CooldownDuration)
-					if switched, from, to := superRuntime.switchNextHTTPS(); switched {
-						m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单触发 HTTP 412，隔离原域名并切换备用域名：%s -> %s。", from, to))
+				if biliticket.HTTPStatusCode(err) == http.StatusPreconditionFailed {
+					if proxyRuntime == nil {
+						cooldown := recordDirectEgress412()
+						if cooldown <= 0 {
+							cooldown = noProxyCreate412RetryWait
+						}
+						consecutiveNoProxy412++
+						if cfg.allowEarlyExitToRestock && consecutiveNoProxy412 >= hybridNoProxy412EarlyExitStreak {
+							m.appendTaskLogAsync(taskID, "warn", "首发阶段直连 IP 触发 412 风控熔断，提前结束盲冲转入静默回流检测保护 IP。")
+							m.setRuntime(taskID, deadlineStatus, deadlineMessage, "warn")
+							return false
+						}
+						m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单触发 HTTP 412（直连 IP 不切域名，静默冷却 %dms 后重试）。", cooldown.Milliseconds()))
+						if !m.wait(ctx, cooldown) {
+							return false
+						}
 						continue
 					}
+					if superRuntime != nil {
+						superRuntime.mark412Cooldown(superMode412CooldownDuration)
+						if switched, from, to := superRuntime.switchNextHTTPS(); switched {
+							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单触发 HTTP 412，隔离原域名并切换备用域名：%s -> %s。", from, to))
+							continue
+						}
+					}
+				}
+				if isPrepareNotOpenYet(err) {
+					notOpenWait := minDuration(interval, openingNotOpenRetryWait)
+					m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("准备订单提示未开售，%dms 后极速补枪：%s", notOpenWait.Milliseconds(), err.Error()))
+					if !m.wait(ctx, notOpenWait) {
+						return false
+					}
+					continue
 				}
 				if inHighDensity && !isCreateRisk(biliticket.OrderCreateResult{}, err) {
 					// SuperMode V2: only switch away from show.bilibili.com on genuine edge/transport failures
 					// (429 / 1.2s timeout / network reset), NEVER on business errors like "未开售".
-					if inPhaseA && superRuntime != nil && isPrepareDomainFailoverError(err) {
+					if inPhaseA && superRuntime != nil && isPrepareDomainFailoverErrorForMode(err, proxyRuntime != nil) {
 						if switched, from, to := superRuntime.switchNextHTTPS(); switched {
 							m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("准备订单遇边缘故障（%s），切换已预热备用域名：%s -> %s。", err.Error(), from, to))
 							continue
@@ -1267,6 +1330,9 @@ orderLoop:
 					return false
 				}
 				continue
+			}
+			if proxyRuntime == nil {
+				clearDirectEgress412()
 			}
 			activePrepared = prepared
 			activePreparedAt = time.Now()
@@ -1299,6 +1365,7 @@ orderLoop:
 				batchOpts.attemptTimeout = openingPhaseACreateTimeout
 			}
 			outcome := m.runStaggeredCreateBatchWithOptions(ctx, client, latestTask, cookie, prepared, plan.maxAttempts, plan.pacing, plan.maxInFlight, deadlineExceeded, batchOpts)
+			releaseTurn()
 			totalCreateCount += outcome.attemptsDispatched
 			if outcome.orderID != "" {
 				hitShot := totalCreateCount - outcome.attemptsDispatched + outcome.orderAttempt
@@ -1322,32 +1389,59 @@ orderLoop:
 				continue orderLoop
 			} else if outcome.riskErr != nil {
 				clearActivePrepared()
-				if superRuntime != nil && isHTTP412Error(outcome.riskResult, outcome.riskErr) {
-					superRuntime.mark412Cooldown(superMode412CooldownDuration)
-				}
-				if switched, reason, from, to := switchSuperModeRuntime(superRuntime, outcome.riskResult, outcome.riskErr); switched {
-					consecutiveNoProxy412 = 0
-					m.setRuntime(taskID, "running", superModeSwitchMessage(reason, from, to), "warn")
-					continue orderLoop
-				}
-				if shouldSwitchProxyForCreateError(outcome.riskResult, outcome.riskErr) {
-					if m.switchProxy(ctx, taskID, proxyRuntime, "创建订单触发代理切换："+outcome.riskErr.Error()) {
+				if isHTTP412Error(outcome.riskResult, outcome.riskErr) {
+					if proxyRuntime == nil {
+						cooldown := recordDirectEgress412()
+						if cooldown <= 0 {
+							cooldown = noProxyCreate412RetryWait
+						}
+						consecutiveNoProxy412++
+						if cfg.allowEarlyExitToRestock && consecutiveNoProxy412 >= hybridNoProxy412EarlyExitStreak {
+							m.appendTaskLogAsync(taskID, "warn", "首发阶段直连 IP 触发 412 风控熔断，提前结束盲冲转入静默回流检测保护 IP。")
+							m.setRuntime(taskID, deadlineStatus, deadlineMessage, "warn")
+							return false
+						}
+						createErr = outcome.riskErr
+						createFailedMessage = fmt.Sprintf("创建订单失败：%s（直连 IP 不切域名，静默冷却 %dms）", outcome.riskErr.Error(), cooldown.Milliseconds())
+						createRetryInterval = cooldown
+						burstHalted = true
+					} else {
+						if superRuntime != nil {
+							superRuntime.mark412Cooldown(superMode412CooldownDuration)
+						}
+						if switched, reason, from, to := switchSuperModeRuntimeForMode(superRuntime, outcome.riskResult, outcome.riskErr, true); switched {
+							consecutiveNoProxy412 = 0
+							m.setRuntime(taskID, "running", superModeSwitchMessage(reason, from, to), "warn")
+							continue orderLoop
+						}
+						if shouldSwitchProxyForCreateError(outcome.riskResult, outcome.riskErr) {
+							if m.switchProxy(ctx, taskID, proxyRuntime, "创建订单触发代理切换："+outcome.riskErr.Error()) {
+								consecutiveNoProxy412 = 0
+								continue orderLoop
+							}
+						}
+						burstHalted = true
+						createErr = outcome.riskErr
+						createFailedMessage = "创建订单失败：" + outcome.riskErr.Error()
+						createRetryInterval = createErrorRetryInterval(outcome.riskResult, outcome.riskErr, proxyRuntime, interval)
+					}
+				} else {
+					if switched, reason, from, to := switchSuperModeRuntimeForMode(superRuntime, outcome.riskResult, outcome.riskErr, proxyRuntime != nil); switched {
 						consecutiveNoProxy412 = 0
+						m.setRuntime(taskID, "running", superModeSwitchMessage(reason, from, to), "warn")
 						continue orderLoop
 					}
-				}
-				if isHTTP412Error(outcome.riskResult, outcome.riskErr) {
-					consecutiveNoProxy412++
-					if cfg.allowEarlyExitToRestock && proxyRuntime == nil && ((superRuntime != nil && superRuntime.allHTTPSInCooldown()) || consecutiveNoProxy412 >= hybridNoProxy412EarlyExitStreak) {
-						m.appendTaskLogAsync(taskID, "warn", "首发阶段触发 412 风控熔断，提前结束盲冲转入静默回流检测保护 IP。")
-						m.setRuntime(taskID, deadlineStatus, deadlineMessage, "warn")
-						return false
+					if shouldSwitchProxyForCreateError(outcome.riskResult, outcome.riskErr) {
+						if m.switchProxy(ctx, taskID, proxyRuntime, "创建订单触发代理切换："+outcome.riskErr.Error()) {
+							consecutiveNoProxy412 = 0
+							continue orderLoop
+						}
 					}
+					burstHalted = true
+					createErr = outcome.riskErr
+					createFailedMessage = "创建订单失败：" + outcome.riskErr.Error()
+					createRetryInterval = createErrorRetryInterval(outcome.riskResult, outcome.riskErr, proxyRuntime, interval)
 				}
-				burstHalted = true
-				createErr = outcome.riskErr
-				createFailedMessage = "创建订单失败：" + outcome.riskErr.Error()
-				createRetryInterval = createErrorRetryInterval(outcome.riskResult, outcome.riskErr, proxyRuntime, interval)
 			} else if outcome.notOpenYet && outcome.rateLimitedCount == 0 {
 				consecutiveSoftBlocks = 0
 				notOpenWait := minDuration(interval, openingNotOpenRetryWait)
@@ -1359,14 +1453,18 @@ orderLoop:
 			} else if outcome.softBlocked {
 				clearActivePrepared()
 				consecutiveSoftBlocks++
-				burstHalted = true
 				if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
 					client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 				}
-				// SuperMode V2: 900001/900002/221 is backend UID/IP rate-limit — NEVER pivot to cross-site domains.
-				// Drop to single-flight and back off progressively so the sliding window clears.
-				waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
-				m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("检测到软风控阻塞（%d，连续第 %d 次），保持当前域名并降为单枪退避 %dms 后重试。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
+				var waitDur time.Duration
+				if inHighDensity {
+					waitDur = applyOrderPacingJitter(openingSoftBlockRetryWait, openingSoftBlockRetryFloor)
+					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("开售窗口检测到软风控（%d，连续第 %d 次），保持当前域名与高频模式抖动 %dms 后重试。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
+				} else {
+					burstHalted = true
+					waitDur = softBlockBackoffWait(consecutiveSoftBlocks, interval)
+					m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("检测到软风控阻塞（%d，连续第 %d 次），保持当前域名退避 %dms 后重试。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
+				}
 				if !m.wait(ctx, waitDur) {
 					return false
 				}
@@ -1455,9 +1553,11 @@ orderLoop:
 			clearActivePrepared()
 			for createAttempt := 1; createAttempt <= plan.maxAttempts; createAttempt++ {
 				if ctx.Err() != nil {
+					releaseTurn()
 					return false
 				}
 				if deadlineExceeded != nil && deadlineExceeded() {
+					releaseTurn()
 					m.setRuntime(taskID, deadlineStatus, deadlineMessage, deadlineLevel)
 					return false
 				}
@@ -1472,36 +1572,49 @@ orderLoop:
 				totalCreateCount++
 				if createErr != nil {
 					if result.Code == 100079 {
+						releaseTurn()
 						m.setRuntime(taskID, "duplicate_order", "存在重复订单，已停止。", "warn")
 						return false
 					}
 					if result.Code == 100034 && result.PayMoney > 0 {
+						releaseTurn()
 						m.applyPayMoneyUpdate(taskID, latestTask.PayMoney, result.PayMoney)
 						cachedTask.PayMoney = result.PayMoney
 						continue orderLoop
 					}
 					if isHTTP412Error(result, createErr) {
+						if proxyRuntime == nil {
+							releaseTurn()
+							cooldown := recordDirectEgress412()
+							if cooldown <= 0 {
+								cooldown = noProxyCreate412RetryWait
+							}
+							consecutiveNoProxy412++
+							if cfg.allowEarlyExitToRestock && consecutiveNoProxy412 >= hybridNoProxy412EarlyExitStreak {
+								m.appendTaskLogAsync(taskID, "warn", "首发阶段直连 IP 触发 412 风控熔断，提前结束盲冲转入静默回流检测保护 IP。")
+								m.setRuntime(taskID, deadlineStatus, deadlineMessage, "warn")
+								return false
+							}
+							burstHalted = true
+							createFailedMessage = fmt.Sprintf("创建订单失败：%s（直连 IP 不切域名，静默冷却 %dms）", createErr.Error(), cooldown.Milliseconds())
+							createRetryInterval = cooldown
+							break
+						}
 						if superRuntime != nil {
 							superRuntime.mark412Cooldown(superMode412CooldownDuration)
 						}
 					}
-					if switched, reason, from, to := switchSuperModeRuntime(superRuntime, result, createErr); switched {
+					if switched, reason, from, to := switchSuperModeRuntimeForMode(superRuntime, result, createErr, proxyRuntime != nil); switched {
+						releaseTurn()
 						consecutiveNoProxy412 = 0
 						m.setRuntime(taskID, "running", superModeSwitchMessage(reason, from, to), "warn")
 						continue orderLoop
 					}
 					if shouldSwitchProxyForCreateError(result, createErr) {
+						releaseTurn()
 						if m.switchProxy(ctx, taskID, proxyRuntime, "创建订单触发代理切换："+createErr.Error()) {
 							consecutiveNoProxy412 = 0
 							continue orderLoop
-						}
-						if isHTTP412Error(result, createErr) {
-							consecutiveNoProxy412++
-							if cfg.allowEarlyExitToRestock && proxyRuntime == nil && ((superRuntime != nil && superRuntime.allHTTPSInCooldown()) || consecutiveNoProxy412 >= hybridNoProxy412EarlyExitStreak) {
-								m.appendTaskLogAsync(taskID, "warn", "首发阶段触发 412 风控熔断，提前结束盲冲转入静默回流检测保护 IP。")
-								m.setRuntime(taskID, deadlineStatus, deadlineMessage, "warn")
-								return false
-							}
 						}
 						burstHalted = true
 						createFailedMessage = "创建订单失败：" + createErr.Error()
@@ -1513,28 +1626,40 @@ orderLoop:
 						createFailedMessage = "创建订单失败：" + createErr.Error()
 						if createAttempt < plan.maxAttempts {
 							if !m.wait(ctx, minDuration(interval, openingNotOpenRetryWait)) {
+								releaseTurn()
 								return false
 							}
 						}
 						continue
 					}
 					if isCreateSoftBlocked(result) {
+						releaseTurn()
 						consecutiveSoftBlocks++
-						burstHalted = true
 						if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
 							client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 						}
-						waitDur := softBlockBackoffWait(consecutiveSoftBlocks, interval)
-						createFailedMessage = fmt.Sprintf("创建订单失败：%s（连续第 %d 次软风控，保持当前域名退避 %dms）", createErr.Error(), consecutiveSoftBlocks, waitDur.Milliseconds())
+						var waitDur time.Duration
+						if cfg.openingBurstEnabled && time.Since(flowStartedAt) < openingHighDensityWindow {
+							waitDur = applyOrderPacingJitter(openingSoftBlockRetryWait, openingSoftBlockRetryFloor)
+							createFailedMessage = fmt.Sprintf("创建订单失败：%s（开售期第 %d 次软风控，保持当前域名抖动 %dms 后继续）", createErr.Error(), consecutiveSoftBlocks, waitDur.Milliseconds())
+						} else {
+							burstHalted = true
+							waitDur = softBlockBackoffWait(consecutiveSoftBlocks, interval)
+							createFailedMessage = fmt.Sprintf("创建订单失败：%s（连续第 %d 次软风控，保持当前域名退避 %dms）", createErr.Error(), consecutiveSoftBlocks, waitDur.Milliseconds())
+						}
 						createRetryInterval = waitDur
 						break
 					}
 					if biliticket.HTTPStatusCode(createErr) == 0 {
 						consecutiveSoftBlocks = 0
+						if proxyRuntime == nil {
+							clearDirectEgress412()
+						}
 					}
 					if result.Code == 100009 || result.Code == 219 {
 						consecutiveSoldOut++
 						if cfg.allowEarlyExitToRestock && time.Since(flowStartedAt) >= hybridSoldOutEarlyExitMinElapsed && consecutiveSoldOut >= hybridSoldOutEarlyExitStreak {
+							releaseTurn()
 							m.appendTaskLogAsync(taskID, "info", "首发池连续确认库存不足，提前结束盲冲转入回流捡漏。")
 							m.setRuntime(taskID, deadlineStatus, deadlineMessage, "info")
 							return false
@@ -1559,12 +1684,17 @@ orderLoop:
 							}
 						}
 						if retryGap > 0 && !m.wait(ctx, retryGap) {
+							releaseTurn()
 							return false
 						}
 					}
 					continue
 				}
+				if proxyRuntime == nil {
+					clearDirectEgress412()
+				}
 				if result.Code == 100079 {
+					releaseTurn()
 					m.setRuntime(taskID, "duplicate_order", "存在重复订单，已停止。", "warn")
 					return false
 				}
@@ -1573,10 +1703,12 @@ orderLoop:
 					continue
 				}
 
+				releaseTurn()
 				orderMsg := fmt.Sprintf("订单创建成功（订单号 %s，第 %d 次请求命中，起售触发 %+dms，prepare %dms，createV2 %dms），正在获取支付二维码。", result.OrderID, totalCreateCount, prepareTriggerDelayMs, prepareElapsed.Milliseconds(), createElapsed.Milliseconds())
 				m.recordOrderCreated(taskID, result.OrderID, orderMsg, checkedAtText())
 				break
 			}
+			releaseTurn()
 		}
 
 		if result.OrderID == "" {
@@ -2132,21 +2264,33 @@ const (
 )
 
 func (m *Manager) runRestockOrderAttempt(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, initialTask model.Task, timeOffset time.Duration) orderAttemptResult {
-	acquired, release := acquireRestockUIDLease(cookie)
-	if !acquired {
-		m.appendTaskLogAsync(taskID, "info", "同账号其他端口正在发起回流下单，本端口错峰让行避免撞 900001。")
-		return orderAttemptRetryDetection
+	var streak int
+	return m.runRestockOrderAttemptWithStreak(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, initialTask, timeOffset, &streak)
+}
+
+func (m *Manager) runRestockOrderAttemptWithStreak(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, initialTask model.Task, timeOffset time.Duration, softBlockStreak *int) orderAttemptResult {
+	release, ok := acquireUIDOrderTurn(ctx, cookie, uidDefaultMinSpacing)
+	if !ok {
+		return orderAttemptStopped
 	}
 	defer release()
-	return m.runOrderAttempt(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, restockCreateAttemptsAfterDetection, initialTask, timeOffset)
+	return m.runOrderAttemptWithStreak(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, restockCreateAttemptsAfterDetection, initialTask, timeOffset, softBlockStreak)
 }
 
 func (m *Manager) runOrderAttempt(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, maxCreateAttempts int, initialTask model.Task, timeOffset time.Duration) orderAttemptResult {
+	var streak int
+	return m.runOrderAttemptWithStreak(ctx, taskID, cookie, deadlineExceeded, proxyRuntime, superRuntime, maxCreateAttempts, initialTask, timeOffset, &streak)
+}
+
+func (m *Manager) runOrderAttemptWithStreak(ctx context.Context, taskID int64, cookie string, deadlineExceeded func() bool, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime, maxCreateAttempts int, initialTask model.Task, timeOffset time.Duration, softBlockStreak *int) orderAttemptResult {
 	if maxCreateAttempts <= 0 {
 		maxCreateAttempts = createOrderAttemptsPerPrepare
 	}
+	if softBlockStreak == nil {
+		var local int
+		softBlockStreak = &local
+	}
 	totalCreateAttempts := 0
-	consecutiveSoftBlocks := 0
 	cachedTask := initialTask
 	restockRateLimitedDomains := make(map[string]struct{})
 	var (
@@ -2207,10 +2351,21 @@ prepareLoop:
 			cancelPrepare()
 			if err != nil {
 				clearActivePrepared()
-				if biliticket.HTTPStatusCode(err) == 412 {
+				if biliticket.HTTPStatusCode(err) == http.StatusPreconditionFailed {
+					if proxyRuntime == nil {
+						cooldown := recordDirectEgress412()
+						if cooldown <= 0 {
+							cooldown = restock412BackoffWait
+						}
+						m.setRuntimeWithCheckedAt(taskID, "running", fmt.Sprintf("订单准备失败：HTTP 412（直连 IP 不切域名，跨端口静默退避 %ds 后返回检测）。", int((cooldown+time.Second-1)/time.Second)), "warn", checkedAt)
+						if !m.wait(ctx, cooldown) {
+							return orderAttemptStopped
+						}
+						return orderAttemptRetryDetection
+					}
 					if superRuntime != nil {
 						superRuntime.mark412Cooldown(superMode412CooldownDuration)
-						if switched, reason, from, to := switchSuperModeRuntime(superRuntime, biliticket.OrderCreateResult{}, err); switched {
+						if switched, reason, from, to := switchSuperModeRuntimeForMode(superRuntime, biliticket.OrderCreateResult{}, err, true); switched {
 							m.setRuntimeWithCheckedAt(taskID, "running", superModeSwitchMessage(reason, from, to), "warn", checkedAt)
 							continue prepareLoop
 						}
@@ -2227,6 +2382,14 @@ prepareLoop:
 					}
 					return orderAttemptRetryDetection
 				}
+				if isPrepareNotOpenYet(err) {
+					notOpenWait := openingNotOpenRetryWait
+					m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("回流准备订单提示未开售，%dms 后快速重试：%s", notOpenWait.Milliseconds(), err.Error()))
+					if !m.wait(ctx, notOpenWait) {
+						return orderAttemptStopped
+					}
+					continue prepareLoop
+				}
 				if errors.Is(err, context.DeadlineExceeded) && superRuntime != nil {
 					from := superRuntime.currentLabel()
 					if superRuntime.switchNext() {
@@ -2236,6 +2399,9 @@ prepareLoop:
 				}
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage("订单准备失败："+err.Error()), "warn", checkedAt)
 				return orderAttemptRetryDetection
+			}
+			if proxyRuntime == nil {
+				clearDirectEgress412()
 			}
 			activePrepared = prepared
 			activePreparedAt = time.Now()
@@ -2285,10 +2451,23 @@ prepareLoop:
 		}
 		if outcome.riskErr != nil {
 			clearActivePrepared()
-			if superRuntime != nil && isHTTP412Error(outcome.riskResult, outcome.riskErr) {
-				superRuntime.mark412Cooldown(superMode412CooldownDuration)
+			if isHTTP412Error(outcome.riskResult, outcome.riskErr) {
+				if proxyRuntime == nil {
+					cooldown := recordDirectEgress412()
+					if cooldown <= 0 {
+						cooldown = restock412BackoffWait
+					}
+					m.setRuntimeWithCheckedAt(taskID, "running", fmt.Sprintf("回流下单触发 HTTP 412（直连 IP 不切域名，跨端口静默冷却 %ds 后返回检测）。", int((cooldown+time.Second-1)/time.Second)), "warn", checkedAt)
+					if !m.wait(ctx, cooldown) {
+						return orderAttemptStopped
+					}
+					return orderAttemptRetryDetection
+				}
+				if superRuntime != nil {
+					superRuntime.mark412Cooldown(superMode412CooldownDuration)
+				}
 			}
-			if switched, reason, from, to := switchSuperModeRuntime(superRuntime, outcome.riskResult, outcome.riskErr); switched {
+			if switched, reason, from, to := switchSuperModeRuntimeForMode(superRuntime, outcome.riskResult, outcome.riskErr, proxyRuntime != nil); switched {
 				m.setRuntime(taskID, "running", superModeSwitchMessage(reason, from, to), "warn")
 				continue prepareLoop
 			}
@@ -2300,12 +2479,12 @@ prepareLoop:
 		}
 		if outcome.softBlocked {
 			clearActivePrepared()
-			consecutiveSoftBlocks++
-			if consecutiveSoftBlocks%softBlockCTokenResetStride == 0 {
+			*softBlockStreak++
+			if *softBlockStreak%softBlockCTokenResetStride == 0 {
 				client.ResetCTokenSession(latestTask.AccountID, latestTask.ProjectID)
 			}
-			waitDur := softBlockBackoffWait(consecutiveSoftBlocks, restockSoftBlockRetryWait)
-			m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发软风控阻塞（%d，连续第 %d 次），保持当前域名退避 %dms。", outcome.softBlockResult.Code, consecutiveSoftBlocks, waitDur.Milliseconds()))
+			waitDur := softBlockBackoffWait(*softBlockStreak, restockSoftBlockRetryWait)
+			m.appendTaskLogAsync(taskID, "warn", fmt.Sprintf("回流下单触发软风控阻塞（%d，连续第 %d 次），保持当前域名退避 %dms。", outcome.softBlockResult.Code, *softBlockStreak, waitDur.Milliseconds()))
 			if totalCreateAttempts >= maxCreateAttempts {
 				m.setRuntimeWithCheckedAt(taskID, "running", formatReturnToDetectMessage(fmt.Sprintf("已连续尝试 %d 次下单仍未成功", maxCreateAttempts)), "warn", checkedAt)
 				return orderAttemptRetryDetection
@@ -2316,7 +2495,10 @@ prepareLoop:
 			continue prepareLoop
 		}
 		if outcome.reachedHTTP200 {
-			consecutiveSoftBlocks = 0
+			*softBlockStreak = 0
+			if proxyRuntime == nil {
+				clearDirectEgress412()
+			}
 		}
 		if outcome.inventoryMisses >= restockInventoryMissLimit || outcome.lastResult.Code == 100009 || outcome.lastResult.Code == 219 {
 			clearActivePrepared()
@@ -2860,7 +3042,14 @@ func (m *Manager) orderTicketClientWithOffset(proxyRuntime *taskProxyRuntime, su
 }
 
 func switchSuperModeRuntime(superRuntime *superModeRuntime, result biliticket.OrderCreateResult, err error) (bool, string, string, string) {
+	return switchSuperModeRuntimeForMode(superRuntime, result, err, true)
+}
+
+func switchSuperModeRuntimeForMode(superRuntime *superModeRuntime, result biliticket.OrderCreateResult, err error, allow412Switch bool) (bool, string, string, string) {
 	if superRuntime == nil {
+		return false, "", "", ""
+	}
+	if !allow412Switch && isHTTP412Error(result, err) {
 		return false, "", "", ""
 	}
 	reason := createRiskReason(result, err)
@@ -2979,12 +3168,27 @@ func softBlockBackoffWait(streak int, floor time.Duration) time.Duration {
 	return wait
 }
 
+func isPrepareNotOpenYet(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "[100041]") || strings.Contains(msg, "[80110765]")
+}
+
 func isPrepareDomainFailoverError(err error) bool {
+	return isPrepareDomainFailoverErrorForMode(err, true)
+}
+
+func isPrepareDomainFailoverErrorForMode(err error, allow412Switch bool) bool {
 	if err == nil {
 		return false
 	}
 	status := biliticket.HTTPStatusCode(err)
-	if status == http.StatusPreconditionFailed || status == http.StatusTooManyRequests || status >= 500 {
+	if status == http.StatusPreconditionFailed {
+		return allow412Switch
+	}
+	if status == http.StatusTooManyRequests || status >= 500 {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -3223,29 +3427,6 @@ func (m *Manager) wait(ctx context.Context, duration time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
-	}
-}
-
-func (m *Manager) waitOrRestockSignal(ctx context.Context, duration time.Duration, selected []model.TicketOption, lastSeenMs map[string]int64) bool {
-	if duration <= 0 {
-		return ctx.Err() == nil
-	}
-	deadline := time.Now().Add(duration)
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return ctx.Err() == nil
-		}
-		step := remaining
-		if step > crossPortRestockSignalPollStep {
-			step = crossPortRestockSignalPollStep
-		}
-		if !m.wait(ctx, step) {
-			return false
-		}
-		if _, ok := peekCrossPortRestockSignal(selected, lastSeenMs); ok {
-			return true
-		}
 	}
 }
 
@@ -3498,89 +3679,86 @@ func (m *Manager) refreshHotProjectBeforeSaleStart(ctx context.Context, taskID i
 	return task, true
 }
 
-// 预热连接与 Cookie（避免开售瞬间在 PrepareOrder 热路径阻塞请求 mall.bilibili.com）
-func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, task model.Task, cookie string, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime) {
+// 预热主域名连接与 Cookie（避免开售瞬间在 PrepareOrder 热路径阻塞，同时杜绝多节点探测风暴）
+func (m *Manager) warmupShowBeforeSaleStart(ctx context.Context, taskID int64, task model.Task, cookie string, proxyRuntime *taskProxyRuntime, _ *superModeRuntime) {
 	if m.ticket == nil {
 		return
 	}
 	client := m.ticketClient(proxyRuntime)
-	message := fmt.Sprintf("距离起售不足 %d 秒，开始预热抢票连接。", int(saleStartWarmupBefore.Seconds()))
+	message := fmt.Sprintf("距离起售不足 %d 秒，开始预热主域名抢票连接。", int(saleStartWarmupBefore.Seconds()))
 	m.setRuntime(taskID, "waiting_start", message, "info")
-	if proxyRuntime == nil {
-		m.optimizeDirectEdgeNodes(ctx, taskID, superRuntime, true)
-	}
 	if err := client.WarmupShow(ctx, saleStartWarmupRequestCount); err != nil {
 		m.setRuntime(taskID, "waiting_start", "预热抢票连接失败："+err.Error(), "warn")
 	} else {
-		m.setRuntime(taskID, "waiting_start", fmt.Sprintf("预热完成，已发送 %d 个 HEAD 请求。", saleStartWarmupRequestCount), "info")
+		m.setRuntime(taskID, "waiting_start", fmt.Sprintf("预热完成，已发送 %d 个主域名 HEAD 请求。", saleStartWarmupRequestCount), "info")
 	}
 	if ctx.Err() == nil && task.IsHotProject && strings.TrimSpace(cookie) != "" {
 		client.WarmupOrderCookies(ctx, task, cookie)
 	}
-	if ctx.Err() == nil && superRuntime != nil {
-		currentBase := superRuntime.currentBaseURL()
-		for _, baseURL := range superRuntime.baseURLs {
-			if ctx.Err() != nil {
-				break
-			}
-			if strings.EqualFold(baseURL, currentBase) || !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-				continue
-			}
-			_ = client.WarmupBaseURL(ctx, baseURL, 1)
-		}
-	}
 }
 
-func (m *Manager) optimizeDirectEdgeNodes(ctx context.Context, taskID int64, superRuntime *superModeRuntime, forceResetIdle bool) {
-	if m.ticket == nil || ctx.Err() != nil {
-		return
-	}
-	extraURLs := make([]string, 0, 3)
-	if superRuntime != nil {
-		extraURLs = append(extraURLs, superRuntime.baseURLs...)
-	} else {
-		extraURLs = append(extraURLs, superModeBaseURLs...)
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2800*time.Millisecond)
-	summaries := m.ticket.OptimizeEdgeNodes(probeCtx, forceResetIdle, extraURLs...)
-	cancel()
-	if len(summaries) == 0 {
-		return
-	}
-	segments := make([]string, 0, len(summaries))
-	for _, item := range summaries {
-		if text := item.FormatLogSegment(); text != "" {
-			segments = append(segments, text)
-		}
-	}
-	if len(segments) > 0 {
-		m.appendTaskLogAsync(taskID, "info", "官方节点并发测速优选完成（400ms 自动故障回退已启用）："+strings.Join(segments, "；")+"。")
-	}
-	if superRuntime != nil {
-		if promoted, label, rttMs := superRuntime.reorderByRTT(summaries); promoted {
-			m.appendTaskLogAsync(taskID, "info", fmt.Sprintf("SuperMode 已按实测最低延迟自动选定首发主域名：%s（%dms）。", label, rttMs))
-		}
-	}
-}
-
-func (m *Manager) keepAliveShowBeforeSaleStart(ctx context.Context, proxyRuntime *taskProxyRuntime, superRuntime *superModeRuntime) {
+func (m *Manager) keepAliveShowBeforeSaleStart(ctx context.Context, proxyRuntime *taskProxyRuntime, _ *superModeRuntime) {
 	if m.ticket == nil || ctx.Err() != nil {
 		return
 	}
 	client := m.ticketClient(proxyRuntime)
 	_ = client.WarmupShow(ctx, 1)
-	if superRuntime != nil {
-		currentBase := superRuntime.currentBaseURL()
-		for _, baseURL := range superRuntime.baseURLs {
-			if ctx.Err() != nil {
-				break
-			}
-			if strings.EqualFold(baseURL, currentBase) || !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-				continue
-			}
-			_ = client.WarmupBaseURL(ctx, baseURL, 1)
-		}
+}
+
+func portTimeSyncStatusFromResult(result timesync.Result) PortTimeSyncStatus {
+	if result.SyncedAt.IsZero() {
+		return PortTimeSyncStatus{}
 	}
+	source := strings.TrimSpace(result.Source)
+	if source == "" {
+		source = "bilibili"
+	}
+	return PortTimeSyncStatus{
+		Synced:              true,
+		Source:              source,
+		OffsetMillis:        result.OffsetMillis,
+		MinRTTMillis:        result.MinRTTMillis,
+		AverageRTTMillis:    result.AverageRTTMillis,
+		AveragedSampleCount: result.AveragedSampleCount,
+		TotalSampleCount:    result.TotalSampleCount,
+		SyncedAt:            result.SyncedAt.Format(time.RFC3339),
+	}
+}
+
+func (m *Manager) cachedPortClock(maxAge time.Duration) (timesync.Result, bool) {
+	m.portClockMu.Lock()
+	defer m.portClockMu.Unlock()
+	if m.portClock.SyncedAt.IsZero() || maxAge <= 0 || time.Since(m.portClock.SyncedAt) > maxAge {
+		return timesync.Result{}, false
+	}
+	return m.portClock, true
+}
+
+func (m *Manager) storePortClock(result timesync.Result) {
+	if result.SyncedAt.IsZero() {
+		result.SyncedAt = time.Now()
+	}
+	m.portClockMu.Lock()
+	m.portClock = result
+	m.portClockMu.Unlock()
+}
+
+func (m *Manager) PortTimeSyncStatus() PortTimeSyncStatus {
+	m.portClockMu.Lock()
+	defer m.portClockMu.Unlock()
+	return portTimeSyncStatusFromResult(m.portClock)
+}
+
+func (m *Manager) SyncPortTime(ctx context.Context) (PortTimeSyncStatus, error) {
+	if m.timeSync == nil {
+		return PortTimeSyncStatus{}, errors.New("时间同步器未初始化")
+	}
+	result, err := m.performTimeSync(ctx)
+	if err != nil {
+		return PortTimeSyncStatus{}, err
+	}
+	m.storePortClock(result)
+	return portTimeSyncStatusFromResult(result), nil
 }
 
 func (m *Manager) performTimeSync(ctx context.Context) (timesync.Result, error) {
@@ -3594,17 +3772,32 @@ func (m *Manager) resyncTaskTimeBeforeSaleStart(ctx context.Context, task model.
 	if m.timeSync == nil {
 		return task, previousOffset, false
 	}
-	result, err := m.performTimeSync(ctx)
-	if err != nil {
-		if m.store != nil && task.ID > 0 {
-			m.setRuntime(task.ID, "waiting_start", "开售前二次校时失败，继续沿用上次偏移："+err.Error(), "warn")
+	result, reused := m.cachedPortClock(portClockReuseMaxAge)
+	if !reused {
+		var err error
+		result, err = m.performTimeSync(ctx)
+		if err != nil {
+			if m.store != nil && task.ID > 0 {
+				m.setRuntime(task.ID, "waiting_start", "开售前二次校时失败，继续沿用上次偏移："+err.Error(), "warn")
+			}
+			return task, previousOffset, false
 		}
-		return task, previousOffset, false
+		m.storePortClock(result)
 	}
 	newOffset := time.Duration(result.OffsetMillis) * time.Millisecond
 	driftMillis := result.OffsetMillis - previousOffset.Milliseconds()
+	sourceLabel := "哔哩哔哩时间"
+	if strings.EqualFold(result.Source, "ntp") {
+		sourceLabel = "NTP 兜底时间"
+	}
+	reuseNote := ""
+	if reused {
+		reuseNote = "（复用本端口最新校时）"
+	}
 	message := fmt.Sprintf(
-		"开售前二次精准校时完成：哔哩哔哩时间 offset=%+dms（较上次修正 %+dms），最低RTT=%dms，最低%d次平均RTT=%dms。",
+		"开售前二次精准校时完成%s：%s offset=%+dms（较上次修正 %+dms），最低RTT=%dms，最低%d次平均RTT=%dms。",
+		reuseNote,
+		sourceLabel,
 		result.OffsetMillis,
 		driftMillis,
 		result.MinRTTMillis,
@@ -3635,20 +3828,35 @@ func (m *Manager) syncTaskTime(ctx context.Context, task model.Task) (model.Task
 		return updated, err
 	}
 
-	result, err := m.performTimeSync(ctx)
-	if err != nil {
-		updated, log, setErr := m.store.SetTaskRuntime(ctx, task.ID, model.TaskRuntimeUpdate{
-			Status:      "failed",
-			LastMessage: "时间同步失败：" + err.Error(),
-		}, "error")
-		if setErr == nil {
-			m.publishTaskAndLog(updated, log)
+	result, reused := m.cachedPortClock(portClockReuseMaxAge)
+	if !reused {
+		var err error
+		result, err = m.performTimeSync(ctx)
+		if err != nil {
+			updated, log, setErr := m.store.SetTaskRuntime(ctx, task.ID, model.TaskRuntimeUpdate{
+				Status:      "failed",
+				LastMessage: "时间同步失败：" + err.Error(),
+			}, "error")
+			if setErr == nil {
+				m.publishTaskAndLog(updated, log)
+			}
+			return model.Task{}, err
 		}
-		return model.Task{}, err
+		m.storePortClock(result)
 	}
 
+	sourceLabel := "哔哩哔哩时间"
+	if strings.EqualFold(result.Source, "ntp") {
+		sourceLabel = "NTP 兜底时间"
+	}
+	reuseNote := ""
+	if reused {
+		reuseNote = "（复用本端口最新校时）"
+	}
 	message := fmt.Sprintf(
-		"时间同步完成：哔哩哔哩时间 offset=%+dms，最低%d次平均RTT=%dms（共采样%d次）。",
+		"时间同步完成%s：%s offset=%+dms，最低%d次平均RTT=%dms（共采样%d次）。",
+		reuseNote,
+		sourceLabel,
 		result.OffsetMillis,
 		result.AveragedSampleCount,
 		result.AverageRTTMillis,
