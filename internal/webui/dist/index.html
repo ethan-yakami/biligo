@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Biligo Lite 精简控制台</title>
+<style>
+  :root {
+    --bg: #f4f2ec; --card: #ffffff; --side: #1d2024; --ink: #1c2026;
+    --muted: #68707c; --line: #e2dfd7; --brand: #b5452e; --brand-hover: #983622;
+    --ok: #1d7f4b; --warn: #b4690e; --err: #c22e2e; --info: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); font-size: 14px; }
+  .shell { display: flex; min-height: 100vh; }
+  .sidebar { width: 210px; background: var(--side); color: #eceef2; padding: 20px 14px; display: flex; flex-direction: column; flex-shrink: 0; }
+  .brand small { display: block; color: #9ea6b2; font-size: 11px; letter-spacing: 1px; text-transform: uppercase; }
+  .brand h1 { margin: 4px 0 22px; font-size: 20px; font-weight: 700; }
+  .nav button { width: 100%; text-align: left; border: 0; background: transparent; color: #c4cad4; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 4px; transition: .15s; }
+  .nav button:hover { background: rgba(255,255,255,.08); color: #fff; }
+  .nav button.active { background: var(--brand); color: #fff; font-weight: 600; }
+  .side-foot { margin-top: auto; font-size: 12px; color: #9ea6b2; padding: 8px 6px; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .dot.bad { background: var(--err); }
+  .main { flex: 1; padding: 18px 24px 36px; min-width: 0; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  .topbar h2 { margin: 0; font-size: 20px; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 140px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  input, select, textarea { border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; font: inherit; background: #fff; color: var(--ink); width: 100%; }
+  textarea { min-height: 76px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .btn { border: 1px solid var(--line); background: #fff; color: var(--ink); padding: 7px 12px; border-radius: 7px; cursor: pointer; font: inherit; font-weight: 500; transition: .12s; white-space: nowrap; }
+  .btn:hover { background: #f3f1ec; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .btn.primary:hover { background: var(--brand-hover); }
+  .btn.ok { background: var(--ok); color: #fff; border-color: var(--ok); }
+  .btn.warn { background: var(--warn); color: #fff; border-color: var(--warn); }
+  .btn.danger { color: var(--err); border-color: #ebcaca; }
+  .btn.sm { padding: 4px 8px; font-size: 12px; }
+  .tag { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #efede7; color: var(--ink); }
+  .tag.ok { background: #e6f4ec; color: var(--ok); }
+  .tag.warn { background: #fdf3e1; color: var(--warn); }
+  .tag.err { background: #fbe9e9; color: var(--err); }
+  .tag.info { background: #e8f0fe; color: var(--info); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .banner { padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; display: none; }
+  .banner.show { display: block; }
+  .banner.err { background: #fbe9e9; color: var(--err); border: 1px solid #ecc6c6; }
+  .banner.ok { background: #e6f4ec; color: var(--ok); border: 1px solid #c3e4d0; }
+  .check-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; background: #faf9f6; }
+  .check-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px dashed #ebe8e0; font-size: 13px; }
+  .check-item:last-child { border-bottom: 0; }
+  .check-item input[type=checkbox] { width: auto; }
+  .log-box { max-height: 360px; overflow-y: auto; font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: #181a1e; color: #e2e6ed; padding: 10px 12px; border-radius: 8px; }
+  .log-line { padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,.06); display: flex; gap: 8px; }
+  .log-line .lv { font-weight: 700; min-width: 42px; }
+  .lv.info { color: #60a5fa; } .lv.warn { color: #fbbf24; } .lv.error { color: #f87171; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: none; align-items: center; justify-content: center; z-index: 99; }
+  .modal-bg.show { display: flex; }
+  .modal { background: #fff; border-radius: 12px; padding: 20px; max-width: 420px; width: 92%; text-align: center; }
+  .modal img { max-width: 240px; border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; }
+  .hide { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><small>Single-Process · 精简版</small><h1>Biligo Lite <span class="tag info" style="font-size:11px;vertical-align:middle">Lite</span></h1></div>
+    <nav class="nav">
+      <button data-tab="accounts" class="active" onclick="setTab('accounts')">账号管理</button>
+      <button data-tab="infra" onclick="setTab('infra')">代理与通知</button>
+      <button data-tab="tasks" onclick="setTab('tasks')">抢票任务</button>
+      <button data-tab="monitor" onclick="setTab('monitor')">实时监控</button>
+    </nav>
+    <div class="side-foot"><span id="sseDot" class="dot"></span><span id="sseText">SSE 连接中</span></div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <h2 id="pageTitle">账号管理</h2><span class="tag info">Lite 精简版</span>
+      <div class="actions">
+        <span id="clockBadge" class="tag">未校时</span>
+        <button class="btn" onclick="syncClock()">一键校时</button>
+        <button class="btn ok" onclick="dispatchAll()">全部下发</button>
+        <button class="btn warn" onclick="pauseAll()">全部暂停</button>
+        <button class="btn" onclick="loadAll()">刷新</button>
+      </div>
+    </header>
+
+    <div id="errBanner" class="banner err"></div>
+    <div id="okBanner" class="banner ok"></div>
+
+    <!-- TAB: ACCOUNTS -->
+    <section id="tab-accounts">
+      <div class="grid2">
+        <div class="card">
+          <h3>扫码登录</h3>
+          <div class="row">
+            <div class="field"><label>账号名称</label><input id="qrName" placeholder="留空默认 B站昵称" /></div>
+            <div class="field"><label>备注</label><input id="qrNote" placeholder="可选" /></div>
+          </div>
+          <div class="row">
+            <button class="btn primary" onclick="startQR()">生成二维码</button>
+            <button class="btn" onclick="stopQR()">停止轮询</button>
+            <span id="qrStatus" class="muted">未开始</span>
+          </div>
+          <div id="qrWrap" style="text-align:center"></div>
+        </div>
+        <div class="card">
+          <h3>Cookie 添加 / 批量 JSON 导入</h3>
+          <div class="row">
+            <div class="field"><label>名称</label><input id="accName" placeholder="如 主号" /></div>
+            <div class="field"><label>备注</label><input id="accNote" placeholder="可选" /></div>
+          </div>
+          <div class="field" style="margin-bottom:8px"><label>Cookie（支持单条直接登录或 JSON 数组 {"accounts":[...]}）</label><textarea id="accCookie" placeholder="SESSDATA=...; bili_jct=...; DedeUserID=..."></textarea></div>
+          <div class="row">
+            <button class="btn primary" onclick="addAccountByCookie()">验证并添加</button>
+            <button class="btn" onclick="saveAccountRaw()">直接保存</button>
+            <button class="btn" onclick="importAccountsJSON()">批量导入 JSON</button>
+            <button class="btn" onclick="exportAccountsJSON()">导出 JSON</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>已保存账号</h3>
+        <table>
+          <thead><tr><th>ID</th><th>名称</th><th>状态</th><th>Cookie 预览</th><th>备注</th><th>操作</th></tr></thead>
+          <tbody id="accountsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB: INFRA (PROXY + NOTIFY) -->
+    <section id="tab-infra" class="hide">
+      <div class="grid2">
+        <div class="card">
+          <h3>代理组（青果云 API / 静态代理）</h3>
+          <div class="row">
+            <div class="field"><label>组名</label><input id="pgName" placeholder="如 青果-15IP" /></div>
+            <div class="field"><label>类型</label><select id="pgType" onchange="togglePGFields()"><option value="api">青果云 API</option><option value="static">静态代理</option></select></div>
+          </div>
+          <div id="pgApiFields">
+            <div class="row">
+              <div class="field"><label>AuthKey</label><input id="qgKey" placeholder="青果 authKey" /></div>
+              <div class="field"><label>AuthPwd</label><input id="qgPwd" placeholder="青果 authPwd" /></div>
+            </div>
+            <div class="row">
+              <div class="field"><label>提取数量</label><input id="qgNum" type="number" value="5" /></div>
+              <div class="field"><label>地区代码</label><input id="qgArea" value="310000,320100,320500,330100" /></div>
+              <div class="field"><label>协议</label><select id="qgProto"><option value="http">http</option><option value="socks5">socks5</option></select></div>
+            </div>
+          </div>
+          <div class="row"><button class="btn primary" onclick="createProxyGroup()">创建代理组</button></div>
+          <table>
+            <thead><tr><th>ID</th><th>名称</th><th>类型</th><th>节点数</th><th>操作</th></tr></thead>
+            <tbody id="pgBody"></tbody>
+          </table>
+          <div id="pgNodesWrap" class="hide" style="margin-top:12px">
+            <h4>节点列表（组 #<span id="pgNodesTitle"></span>）</h4>
+            <div class="row">
+              <input id="pnHost" placeholder="IP/Host" style="max-width:140px" />
+              <input id="pnPort" placeholder="端口" type="number" style="max-width:85px" />
+              <input id="pnUser" placeholder="用户名" style="max-width:100px" />
+              <input id="pnPass" placeholder="密码" style="max-width:100px" />
+              <button class="btn sm primary" onclick="addProxyNode()">添加节点</button>
+            </div>
+            <table>
+              <thead><tr><th>地址</th><th>协议</th><th>延迟</th><th>归属地</th><th>操作</th></tr></thead>
+              <tbody id="pnBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>通知渠道（PushPlus / Bark）</h3>
+          <div class="row">
+            <div class="field"><label>名称</label><input id="nfName" placeholder="如 微信PushPlus" /></div>
+            <div class="field"><label>类型</label><select id="nfProv"><option value="pushplus">PushPlus</option><option value="bark">Bark</option></select></div>
+          </div>
+          <div class="row"><div class="field"><label>Token / URL</label><input id="nfToken" placeholder="PushPlus token 或 Bark 地址" /></div></div>
+          <div class="row"><button class="btn primary" onclick="createNotif()">添加通知</button></div>
+          <table>
+            <thead><tr><th>名称</th><th>类型</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="nfBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: TASKS -->
+    <section id="tab-tasks" class="hide">
+      <div class="card">
+        <h3>创建 / 配置抢票任务</h3>
+        <div class="row">
+          <div class="field"><label>任务名称</label><input id="tkName" placeholder="如 主号-CP33-Day1" /></div>
+          <div class="field"><label>选择账号</label><select id="tkAcc"></select></div>
+          <div class="field"><label>模式</label><select id="tkMode"><option value="rush">开售抢票</option><option value="hybrid">抢票转回流</option><option value="restock">回流捡漏</option></select></div>
+          <div class="field"><label>出口代理组</label><select id="tkProxy"><option value="0">本机直连</option></select></div>
+        </div>
+        <div class="row">
+          <div class="field" style="flex:2"><label>项目 ID 或链接</label><input id="tkProjInput" placeholder="如 1008877 或会员购链接" /></div>
+          <button class="btn primary" style="margin-top:16px" onclick="fetchProject()">获取项目票档</button>
+          <button class="btn" style="margin-top:16px" onclick="fetchAccountCtx()">拉取实名人/地址</button>
+        </div>
+        <div id="projMeta" class="muted" style="margin-bottom:8px"></div>
+        <div class="field" style="margin-bottom:10px"><label>选择目标票档（可多选用于回流捡漏；开售抢票默认首个勾选票档）</label><div id="ticketList" class="check-list"><span class="muted">请先获取项目票档</span></div></div>
+        <div class="grid2">
+          <div class="field"><label>实名购票人（数量需 ≥ 1）</label><div id="buyerList" class="check-list"><span class="muted">请先拉取实名人</span></div></div>
+          <div>
+            <div class="field" style="margin-bottom:8px"><label>收货地址（可选）</label><select id="tkAddr"><option value="">无/电子票</option></select></div>
+            <div class="row">
+              <div class="field"><label>张数</label><input id="tkQty" type="number" min="1" value="1" /></div>
+              <div class="field"><label>联系人姓名</label><input id="tkBuyerName" placeholder="自动填" /></div>
+              <div class="field"><label>联系人手机</label><input id="tkTel" placeholder="自动填" /></div>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <div class="field"><label>起售时间（YYYY-MM-DD HH:mm:ss）</label><input id="tkSaleStart" placeholder="自动填或手动输入" /></div>
+          <div class="field"><label>轮询间隔（ms，≥200）</label><input id="tkPoll" type="number" min="200" value="500" /></div>
+          <div class="field"><label>转回流秒数</label><input id="tkSwitchSec" type="number" min="5" value="30" /></div>
+          <div class="field"><label>时间策略</label><select id="tkTimeStrat"><option value="bilibili">B站原生校时</option><option value="local">本地时间</option></select></div>
+        </div>
+        <div class="row">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input id="tkStopSiblings" type="checkbox" style="width:auto" /> 同账号本任务锁单后自动暂停该账号其余任务（同场次限购建议勾选）</label>
+          <button class="btn primary" style="margin-left:auto" onclick="createTask()">保存任务</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>任务列表</h3>
+        <table>
+          <thead><tr><th>ID</th><th>任务 / 票档</th><th>账号</th><th>模式</th><th>出口</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="tasksBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB: MONITOR -->
+    <section id="tab-monitor" class="hide">
+      <div class="card">
+        <h3>运行总览</h3>
+        <table>
+          <thead><tr><th>ID</th><th>任务</th><th>出口 IP / 冷却</th><th>状态</th><th>最新消息</th><th>订单 / 支付</th><th>操作</th></tr></thead>
+          <tbody id="monBody"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>实时日志（内存环形缓冲 + 关键落盘） <select id="logFilter" style="width:auto" onchange="renderLogs()"><option value="0">全部任务</option></select></h3>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="qrModal" class="modal-bg" onclick="if(event.target===this)this.classList.remove('show')">
+  <div class="modal">
+    <h3 id="qrModalTitle">扫码支付</h3>
+    <img id="qrModalImg" src="" alt="pay qr" />
+    <div id="qrModalUrl" class="muted" style="word-break:break-all;margin-bottom:10px"></div>
+    <button class="btn" onclick="document.getElementById('qrModal').classList.remove('show')">关闭</button>
+  </div>
+</div>
+
+<script>
+const S = {
+  accounts: [], proxyGroups: [], notifs: [], tasks: [], logs: [], clock: null,
+  project: null, buyers: [], addresses: [], currentPG: 0, qrTimer: null, es: null
+};
+const TITLES = { accounts: '账号管理', infra: '代理与通知', tasks: '抢票任务', monitor: '实时监控' };
+
+function $(id) { return document.getElementById(id); }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function showErr(msg) { $('errBanner').textContent = msg; $('errBanner').classList.add('show'); $('okBanner').classList.remove('show'); }
+function showOk(msg) { $('okBanner').textContent = msg; $('okBanner').classList.add('show'); $('errBanner').classList.remove('show'); }
+async function api(url, opts = {}) {
+  const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  if (res.status === 204) return null;
+  const txt = await res.text();
+  let data = null;
+  try { data = txt ? JSON.parse(txt) : null; } catch { data = txt; }
+  if (!res.ok) throw new Error((data && data.error) || txt || ('HTTP ' + res.status));
+  return data;
+}
+
+function setTab(name) {
+  ['accounts','infra','tasks','monitor'].forEach(t => $('tab-' + t).classList.toggle('hide', t !== name));
+  document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  $('pageTitle').textContent = TITLES[name] || name;
+}
+
+function togglePGFields() { $('pgApiFields').classList.toggle('hide', $('pgType').value !== 'api'); }
+
+function renderClock() {
+  const b = $('clockBadge');
+  if (!S.clock || !S.clock.synced) { b.textContent = '未校时'; b.className = 'tag'; return; }
+  const sign = S.clock.offsetMillis >= 0 ? '+' : '';
+  const src = S.clock.source === 'ntp' ? 'NTP' : 'B站';
+  b.textContent = `${src} ${sign}${S.clock.offsetMillis}ms / RTT ${S.clock.minRttMillis}ms`;
+  b.className = 'tag ' + (S.clock.source === 'ntp' ? 'warn' : 'ok');
+}
+
+async function syncClock() {
+  try {
+    S.clock = await api('/api/time-sync', { method: 'POST' });
+    renderClock();
+    showOk(`校时完成：偏差 ${S.clock.offsetMillis >= 0 ? '+' : ''}${S.clock.offsetMillis}ms，最低RTT ${S.clock.minRttMillis}ms`);
+  } catch (e) { showErr(e.message); }
+}
+
+async function loadAll() {
+  try {
+    const [clk, accs, pgs, nfs, tks, logs] = await Promise.all([
+      api('/api/time-sync').catch(() => null),
+      api('/api/accounts'), api('/api/proxy-groups'),
+      api('/api/notifications'), api('/api/tasks'), api('/api/logs'),
+    ]);
+    if (clk) S.clock = clk;
+    S.accounts = accs || []; S.proxyGroups = pgs || [];
+    S.notifs = nfs || []; S.tasks = tks || []; S.logs = logs || [];
+    renderAll();
+  } catch (e) { showErr(e.message); }
+}
+
+function renderAll() {
+  renderClock();
+  $('accountsBody').innerHTML = S.accounts.map(a => `<tr>
+    <td>${a.id}</td><td><b>${esc(a.name)}</b></td>
+    <td><span class="tag ${a.status==='active'?'ok':'err'}">${esc(a.status)}</span></td>
+    <td class="muted">${esc(a.cookiePreview)}</td><td class="muted">${esc(a.note)}</td>
+    <td><button class="btn sm" onclick="verifyAcc(${a.id})">校验</button> <button class="btn sm danger" onclick="delAcc(${a.id})">删除</button></td>
+  </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无账号</td></tr>';
+
+  const accOpts = S.accounts.map(a => `<option value="${a.id}">${esc(a.name)} (#${a.id})</option>`).join('');
+  $('tkAcc').innerHTML = accOpts || '<option value="0">请先添加账号</option>';
+
+  const pgOpts = '<option value="0">本机直连</option>' + S.proxyGroups.map(g => `<option value="${g.id}">${esc(g.name)} (${g.nodeCount}节点)</option>`).join('');
+  $('tkProxy').innerHTML = pgOpts;
+
+  $('pgBody').innerHTML = S.proxyGroups.map(g => `<tr>
+    <td>${g.id}</td><td><b>${esc(g.name)}</b></td><td>${g.type==='api'?'青果API':'静态'}</td><td>${g.nodeCount}</td>
+    <td>${g.type==='api'?`<button class="btn sm primary" onclick="pullPG(${g.id})">提取</button> `:''}
+    <button class="btn sm" onclick="openPGNodes(${g.id})">节点</button>
+    <button class="btn sm" onclick="testPG(${g.id})">测速</button>
+    <button class="btn sm danger" onclick="delPG(${g.id})">删除</button></td>
+  </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无代理组</td></tr>';
+
+  $('nfBody').innerHTML = S.notifs.map(n => `<tr>
+    <td><b>${esc(n.name)}</b></td><td>${esc(n.provider)}</td>
+    <td><span class="tag ${n.enabled?'ok':'warn'}">${n.enabled?'启用':'停用'}</span></td>
+    <td><button class="btn sm" onclick="testNotif(${n.id})">测试</button>
+    <button class="btn sm" onclick="toggleNotif(${n.id},${!n.enabled})">${n.enabled?'停用':'启用'}</button>
+    <button class="btn sm danger" onclick="delNotif(${n.id})">删除</button></td>
+  </tr>`).join('') || '<tr><td colspan="4" class="muted">暂无通知渠道</td></tr>';
+
+  const statusTag = s => ({ waiting_payment:'ok', running:'info', waiting_start:'warn', paused:'', draft:'', failed:'err', duplicate_order:'err' }[s] || '');
+  const modeLabel = m => ({ rush:'抢票', restock:'回流', hybrid:'抢票+回流' }[m] || m);
+
+  $('tasksBody').innerHTML = S.tasks.map(t => `<tr>
+    <td>${t.id}</td>
+    <td><b>${esc(t.name)}</b><div class="muted">${esc(t.ticketDisplay || (t.projectName + ' #' + t.projectId))} ×${t.quantity}</div></td>
+    <td>${esc(t.accountName || '#' + t.accountId)}</td>
+    <td>${modeLabel(t.taskMode)}</td>
+    <td><span class="tag">${esc(t.egressLabel || (t.proxyGroupId>0?'代理组#'+t.proxyGroupId:'direct'))}</span></td>
+    <td><span class="tag ${statusTag(t.status)}">${esc(t.status)}</span></td>
+    <td><button class="btn sm ok" onclick="dispatchTask(${t.id})">下发</button> <button class="btn sm warn" onclick="pauseTask(${t.id})">暂停</button> <button class="btn sm danger" onclick="delTask(${t.id})">删除</button></td>
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无任务</td></tr>';
+
+  $('monBody').innerHTML = S.tasks.map(t => `<tr>
+    <td>${t.id}</td><td><b>${esc(t.name)}</b><div class="muted">${esc(t.accountName || '#' + t.accountId)}</div></td>
+    <td><span class="tag">${esc(t.egressLabel || 'direct')}</span>${t.cooldownRemainingSec>0?` <span class="tag err">412冷却 ${t.cooldownRemainingSec}s</span>`:''}</td>
+    <td><span class="tag ${statusTag(t.status)}">${esc(t.status)}</span></td>
+    <td class="muted" style="max-width:280px">${esc(t.lastMessage)}</td>
+    <td>${t.orderId ? `<b>${esc(t.orderId)}</b>` : '-'} ${t.paymentQrImageDataUrl ? `<button class="btn sm primary" onclick="showQR(${t.id})">支付码</button>` : ''}</td>
+    <td><button class="btn sm ok" onclick="dispatchTask(${t.id})">下发</button> <button class="btn sm warn" onclick="pauseTask(${t.id})">暂停</button></td>
+  </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无任务</td></tr>';
+
+  const curFilter = $('logFilter').value;
+  $('logFilter').innerHTML = '<option value="0">全部任务</option>' + S.tasks.map(t => `<option value="${t.id}">#${t.id} ${esc(t.name)}</option>`).join('');
+  $('logFilter').value = curFilter || '0';
+  renderLogs();
+}
+
+function renderLogs() {
+  const f = Number($('logFilter').value || 0);
+  const items = S.logs.filter(l => f === 0 || l.taskId === f).slice(0, 150);
+  $('logBox').innerHTML = items.map(l => `<div class="log-line">
+    <span class="lv ${esc(l.level)}">${esc(l.level.toUpperCase())}</span>
+    <span class="muted">[#${l.taskId}]</span>
+    <span>${esc(l.message)}</span>
+  </div>`).join('') || '<div class="muted">暂无日志</div>';
+}
+
+// Accounts
+async function startQR() {
+  try {
+    stopQR();
+    const res = await api('/api/auth/qr/start', { method: 'POST' });
+    $('qrWrap').innerHTML = `<img src="${res.qrImageDataUrl}" style="width:180px;border:1px solid var(--line);border-radius:8px" />`;
+    $('qrStatus').textContent = '请使用 B站 APP 扫码...';
+    S.qrTimer = setInterval(async () => {
+      try {
+        const p = await api('/api/auth/qr/poll', { method: 'POST', body: JSON.stringify({ qrcodeKey: res.qrcodeKey, accountName: $('qrName').value, note: $('qrNote').value }) });
+        $('qrStatus').textContent = p.message || p.status;
+        if (p.status === 'confirmed') { stopQR(); showOk('扫码登录成功！'); loadAll(); }
+        if (p.status === 'expired') stopQR();
+      } catch {}
+    }, 2000);
+  } catch (e) { showErr(e.message); }
+}
+function stopQR() { if (S.qrTimer) { clearInterval(S.qrTimer); S.qrTimer = null; } }
+async function addAccountByCookie() {
+  try {
+    const res = await api('/api/auth/cookie-login', { method: 'POST', body: JSON.stringify({ name: $('accName').value, cookie: $('accCookie').value, note: $('accNote').value }) });
+    if (!res.loggedIn) return showErr('Cookie 无效：' + res.message);
+    $('accCookie').value = ''; showOk('账号验证并添加成功：' + res.username); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function saveAccountRaw() {
+  try {
+    await api('/api/accounts', { method: 'POST', body: JSON.stringify({ name: $('accName').value || '账号', cookie: $('accCookie').value, note: $('accNote').value }) });
+    $('accCookie').value = ''; showOk('已保存账号'); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function importAccountsJSON() {
+  try {
+    const parsed = JSON.parse($('accCookie').value);
+    const accounts = Array.isArray(parsed) ? parsed : (parsed.accounts || []);
+    const res = await api('/api/accounts/import', { method: 'POST', body: JSON.stringify({ accounts }) });
+    showOk(`批量导入成功：${res.imported} 个账号`); $('accCookie').value = ''; loadAll();
+  } catch (e) { showErr('导入失败：' + e.message); }
+}
+async function exportAccountsJSON() {
+  try {
+    const data = await api('/api/accounts/export', { method: 'POST', body: JSON.stringify({}) });
+    await navigator.clipboard.writeText(JSON.stringify(data, null, 2));
+    showOk('已复制导出 JSON 到剪贴板');
+  } catch (e) { showErr(e.message); }
+}
+async function verifyAcc(id) {
+  try {
+    const r = await api(`/api/accounts/${id}/verify`, { method: 'POST' });
+    r.loggedIn ? showOk(`账号 #${id} 有效（${r.username}）`) : showErr(`账号 #${id} 失效：${r.message}`);
+    loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function delAcc(id) { if (!confirm('确定删除该账号？')) return; await api(`/api/accounts/${id}`, { method: 'DELETE' }); loadAll(); }
+
+// Proxy & Notify
+async function createProxyGroup() {
+  try {
+    await api('/api/proxy-groups', { method: 'POST', body: JSON.stringify({
+      name: $('pgName').value || '代理组', type: $('pgType').value, apiProvider: 'qingguo',
+      apiConfig: { authKey: $('qgKey').value, authPwd: $('qgPwd').value, num: $('qgNum').value, area: $('qgArea').value, proxyProtocol: $('qgProto').value, fastFilter: 'true' }
+    }) });
+    showOk('代理组已创建'); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function pullPG(id) { try { const r = await api(`/api/proxy-groups/${id}/pull`, { method: 'POST' }); showOk(`已提取 ${(r.nodes||[]).length} 个节点`); loadAll(); openPGNodes(id); } catch (e) { showErr(e.message); } }
+async function testPG(id) { try { await api(`/api/proxy-groups/${id}/test`, { method: 'POST' }); showOk('节点测速完成'); openPGNodes(id); } catch (e) { showErr(e.message); } }
+async function delPG(id) { if (!confirm('删除该代理组？')) return; await api(`/api/proxy-groups/${id}`, { method: 'DELETE' }); $('pgNodesWrap').classList.add('hide'); loadAll(); }
+async function openPGNodes(id) {
+  S.currentPG = id; $('pgNodesTitle').textContent = id; $('pgNodesWrap').classList.remove('hide');
+  const nodes = await api(`/api/proxy-groups/${id}/nodes`);
+  $('pnBody').innerHTML = (nodes||[]).map(n => `<tr><td>${esc(n.host)}:${n.port}</td><td>${esc(n.protocol)}</td><td>${n.lastLatencyMs?n.lastLatencyMs+'ms':'-'}</td><td class="muted">${esc(n.lastIpLocation)}</td><td><button class="btn sm danger" onclick="delNode(${n.id})">删</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">暂无节点</td></tr>';
+}
+async function addProxyNode() {
+  try {
+    await api(`/api/proxy-groups/${S.currentPG}/nodes`, { method: 'POST', body: JSON.stringify({ host: $('pnHost').value, port: Number($('pnPort').value), username: $('pnUser').value, password: $('pnPass').value, protocol: 'http', enabled: true }) });
+    openPGNodes(S.currentPG); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function delNode(id) { await api(`/api/proxy-nodes/${id}`, { method: 'DELETE' }); openPGNodes(S.currentPG); loadAll(); }
+
+async function createNotif() {
+  try {
+    await api('/api/notifications', { method: 'POST', body: JSON.stringify({ name: $('nfName').value || '通知', provider: $('nfProv').value, config: { token: $('nfToken').value }, enabled: true }) });
+    $('nfToken').value = ''; showOk('通知渠道已添加'); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+async function testNotif(id) { try { await api(`/api/notifications/${id}/test`, { method: 'POST' }); showOk('测试消息已发送'); } catch (e) { showErr(e.message); } }
+async function toggleNotif(id, en) { await api(`/api/notifications/${id}/${en?'enable':'disable'}`, { method: 'POST' }); loadAll(); }
+async function delNotif(id) { await api(`/api/notifications/${id}`, { method: 'DELETE' }); loadAll(); }
+
+// Tasks
+async function fetchProject() {
+  try {
+    const p = await api('/api/ticket-projects/fetch', { method: 'POST', body: JSON.stringify({ accountId: Number($('tkAcc').value||0), projectInput: $('tkProjInput').value }) });
+    S.project = p;
+    $('projMeta').textContent = `${p.projectName} (#${p.projectId}) | type=${p.projectType} | 热门=${p.isHotProject?'是':'否'} | 共 ${(p.options||[]).length} 个票档`;
+    $('ticketList').innerHTML = (p.options||[]).map((o, i) => `<label class="check-item"><input type="checkbox" name="optChk" value="${i}" onchange="onTicketPick()" /> <span>${esc(o.display)}</span></label>`).join('') || '<span class="muted">未获取到票档</span>';
+    showOk('项目信息加载成功');
+  } catch (e) { showErr(e.message); }
+}
+function onTicketPick() {
+  const checked = [...document.querySelectorAll('input[name=optChk]:checked')].map(el => S.project.options[Number(el.value)]);
+  if (checked.length > 0 && checked[0].saleStart && !$('tkSaleStart').value) $('tkSaleStart').value = checked[0].saleStart;
+}
+async function fetchAccountCtx() {
+  try {
+    const accId = Number($('tkAcc').value||0);
+    if (!accId || !S.project) return showErr('请先选择账号并获取项目');
+    const ctx = await api('/api/ticket-projects/account-context', { method: 'POST', body: JSON.stringify({ accountId: accId, projectId: S.project.projectId }) });
+    S.buyers = ctx.buyers || []; S.addresses = ctx.addresses || [];
+    $('buyerList').innerHTML = S.buyers.map((b, i) => `<label class="check-item"><input type="checkbox" name="buyChk" value="${i}" onchange="onBuyerPick()" /> <span>${esc(b.name)} (${esc(b.personalId)})</span></label>`).join('') || '<span class="muted">无实名购票人</span>';
+    $('tkAddr').innerHTML = '<option value="">无/电子票</option>' + S.addresses.map((a, i) => `<option value="${i}">${esc(a.name)} - ${esc(a.phone)} - ${esc(a.fullAddress)}</option>`).join('');
+    if (S.addresses.length > 0) { $('tkAddr').value = '0'; $('tkBuyerName').value = S.addresses[0].name; $('tkTel').value = S.addresses[0].phone; }
+    showOk(`已拉取 ${S.buyers.length} 位实名购票人、${S.addresses.length} 条地址`);
+  } catch (e) { showErr(e.message); }
+}
+function onBuyerPick() {
+  const picked = [...document.querySelectorAll('input[name=buyChk]:checked')].map(el => S.buyers[Number(el.value)]);
+  if (picked.length > 0) {
+    $('tkQty').value = picked.length;
+    if (!$('tkBuyerName').value) $('tkBuyerName').value = picked[0].name;
+    if (!$('tkTel').value && picked[0].tel) $('tkTel').value = picked[0].tel;
+  }
+}
+async function createTask() {
+  try {
+    if (!S.project) return showErr('请先获取项目票档');
+    const opts = [...document.querySelectorAll('input[name=optChk]:checked')].map(el => S.project.options[Number(el.value)]);
+    if (opts.length === 0) return showErr('请至少勾选 1 个目标票档');
+    const buyers = [...document.querySelectorAll('input[name=buyChk]:checked')].map(el => S.buyers[Number(el.value)]);
+    const addrIdx = $('tkAddr').value;
+    const addr = addrIdx !== '' ? S.addresses[Number(addrIdx)] : null;
+    const first = opts[0];
+    const qty = Math.max(1, Number($('tkQty').value || 1));
+    await api('/api/tasks', { method: 'POST', body: JSON.stringify({
+      name: $('tkName').value || `${S.project.projectName}-${first.ticketLevel}`,
+      accountId: Number($('tkAcc').value), taskMode: $('tkMode').value, durationMode: 'unlimited',
+      timeSyncStrategy: $('tkTimeStrat').value,
+      projectId: S.project.projectId, projectName: S.project.projectName, projectType: S.project.projectType, isHotProject: S.project.isHotProject,
+      screenId: first.screenId, skuId: first.skuId, sessionName: first.screenName, ticketLevel: first.ticketLevel,
+      ticketDisplay: first.display, ticketPrice: first.price, saleStart: $('tkSaleStart').value || first.saleStart,
+      linkId: first.linkId, selectedTickets: opts, quantity: qty, orderType: 1, payMoney: first.price * qty,
+      buyerInfo: buyers, buyer: $('tkBuyerName').value, tel: $('tkTel').value, phone: $('tkTel').value, deliverInfo: addr,
+      pollIntervalMillis: Number($('tkPoll').value || 500), switchToRestockSec: Number($('tkSwitchSec').value || 30),
+      proxyGroupId: Number($('tkProxy').value || 0), stopSiblingsOnSuccess: $('tkStopSiblings').checked,
+    }) });
+    showOk('任务已保存'); loadAll();
+  } catch (e) { showErr(e.message); }
+}
+
+async function dispatchTask(id) { try { await api(`/api/tasks/${id}/dispatch`, { method: 'POST' }); showOk(`任务 #${id} 已下发`); } catch (e) { showErr(e.message); } }
+async function pauseTask(id) { try { await api(`/api/tasks/${id}/pause`, { method: 'POST' }); } catch (e) { showErr(e.message); } }
+async function delTask(id) { if (!confirm('确定删除任务？')) return; await api(`/api/tasks/${id}`, { method: 'DELETE' }); loadAll(); }
+async function dispatchAll() { try { const r = await api('/api/tasks/dispatch-all', { method: 'POST' }); showOk(`已下发 ${r.started} 个任务` + ((r.errors||[]).length ? `（失败 ${r.errors.length}：${r.errors.join('；')}）` : '')); } catch (e) { showErr(e.message); } }
+async function pauseAll() { try { const r = await api('/api/tasks/pause-all', { method: 'POST' }); showOk(`已暂停 ${r.stopped} 个运行中任务`); } catch (e) { showErr(e.message); } }
+function showQR(id) {
+  const t = S.tasks.find(x => x.id === id);
+  if (!t) return;
+  $('qrModalTitle').textContent = `订单 ${t.orderId || ''}`;
+  $('qrModalImg').src = t.paymentQrImageDataUrl || '';
+  $('qrModalUrl').textContent = t.paymentUrl || '';
+  $('qrModal').classList.add('show');
+}
+
+function connectSSE() {
+  if (S.es) S.es.close();
+  S.es = new EventSource('/api/events');
+  S.es.onopen = () => { $('sseDot').className = 'dot'; $('sseText').textContent = 'SSE 已连接'; };
+  S.es.onerror = () => { $('sseDot').className = 'dot bad'; $('sseText').textContent = 'SSE 重连中'; };
+  S.es.addEventListener('snapshot', e => {
+    const d = JSON.parse(e.data);
+    if (d.tasks) S.tasks = d.tasks;
+    if (d.logs) S.logs = d.logs;
+    if (d.timeSync) S.clock = d.timeSync;
+    renderAll();
+  });
+  S.es.addEventListener('task.updated', e => {
+    const t = JSON.parse(e.data);
+    const idx = S.tasks.findIndex(x => x.id === t.id);
+    if (idx >= 0) S.tasks[idx] = t; else S.tasks.push(t);
+    renderAll();
+  });
+  S.es.addEventListener('log.created', e => {
+    S.logs.unshift(JSON.parse(e.data));
+    if (S.logs.length > 300) S.logs.length = 300;
+    renderLogs();
+  });
+  S.es.addEventListener('time.synced', e => { S.clock = JSON.parse(e.data); renderClock(); });
+}
+
+loadAll();
+connectSSE();
+</script>
+</body>
+</html>
